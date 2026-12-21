@@ -3,7 +3,10 @@ from io import BytesIO
 from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from urllib.parse import urlsplit
 
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, connections, transaction
 from django.test import override_settings, skipUnlessDBFeature
@@ -405,6 +408,7 @@ class FoundItemAPITest(APITestCase):
                 self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
     # FIT-03/04 사진 검증
+    @override_settings(DEBUG=True)
     def test_fit03_registers_supported_image_formats(self):
         self.client.force_authenticate(self.operator)
         formats = (("JPEG", "jpg", "image/jpeg"), ("PNG", "png", "image/png"), ("WEBP", "webp", "image/webp"))
@@ -418,6 +422,14 @@ class FoundItemAPITest(APITestCase):
                 self.assertIsNotNone(response.data["image"])
                 with item.image.open("rb") as stored:
                     self.assertEqual(stored.read(), content)
+
+                # API가 반환한 URL은 로그인하지 않은 브라우저에서도 사진을 내려준다.
+                photo_url = urlsplit(response.data["image"]).path
+                self.assertEqual(photo_url, f"/media/{item.image.name}")
+                photo_response = APIClient().get(photo_url)
+                self.assertEqual(photo_response.status_code, status.HTTP_200_OK)
+                self.assertEqual(photo_response["Content-Type"], content_type)
+                self.assertEqual(b"".join(photo_response.streaming_content), content)
 
     def test_fit03_and_fit04_reject_invalid_photos(self):
         self.client.force_authenticate(self.operator)
@@ -441,6 +453,7 @@ class FoundItemAPITest(APITestCase):
         self.assertFalse(self.stored.image)
         self.assertEqual(FoundItem.objects.count(), initial_count)
 
+    @override_settings(DEBUG=True)
     def test_fit04_can_replace_photo_and_preserves_it_when_omitted(self):
         self.client.force_authenticate(self.operator)
         url = self.detail_url(self.stored)
@@ -461,6 +474,67 @@ class FoundItemAPITest(APITestCase):
         self.stored.refresh_from_db()
         with self.stored.image.open("rb") as stored:
             self.assertEqual(stored.read(), new_content)
+        photo_response = APIClient().get(urlsplit(new_url).path)
+        self.assertEqual(photo_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(photo_response["Content-Type"], "image/png")
+        self.assertEqual(b"".join(photo_response.streaming_content), new_content)
+
+    # 개발 환경의 공개 습득물 사진 조회
+    @override_settings(DEBUG=True)
+    def test_media_missing_photo_returns_404(self):
+        url = reverse("found-item-photo", kwargs={"photo_path": "2026/12/missing.png"})
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(DEBUG=False)
+    def test_media_is_not_served_when_debug_is_disabled(self):
+        self.client.force_authenticate(self.operator)
+        upload = SimpleUploadedFile("item.png", image_bytes("PNG"), content_type="image/png")
+        response = self.client.post(self.list_url, {**self.payload, "image": upload}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        item = FoundItem.objects.get(pk=response.data["id"])
+        self.assertTrue(item.image.storage.exists(item.image.name))
+        self.assertEqual(APIClient().get(urlsplit(response.data["image"]).path).status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(DEBUG=True)
+    def test_media_does_not_expose_other_folders_or_non_image_files(self):
+        default_storage.save("lost_reports/private.png", ContentFile(image_bytes("PNG")))
+        default_storage.save("found_items/not-photo.txt", ContentFile(b"not an image"))
+        blocked_urls = (
+            "/media/lost_reports/private.png",
+            "/media/found_items/../lost_reports/private.png",
+            "/media/found_items/%2e%2e/lost_reports/private.png",
+            "/media/found_items/not-photo.txt",
+        )
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(DEBUG=True)
+    def test_media_content_type_uses_actual_image_format(self):
+        self.client.force_authenticate(self.operator)
+        content = image_bytes("JPEG")
+        upload = SimpleUploadedFile("item.html", content, content_type="text/html")
+        response = self.client.post(self.list_url, {**self.payload, "image": upload}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        photo_url = urlsplit(response.data["image"]).path
+        self.assertTrue(photo_url.endswith(".html"))
+        photo_response = APIClient().get(photo_url)
+        self.assertEqual(photo_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(photo_response["Content-Type"], "image/jpeg")
+        self.assertEqual(b"".join(photo_response.streaming_content), content)
+
+    @override_settings(DEBUG=True)
+    def test_media_allows_head_but_not_unsafe_methods(self):
+        default_storage.save("found_items/photo.png", ContentFile(image_bytes("PNG")))
+        url = reverse("found-item-photo", kwargs={"photo_path": "photo.png"})
+        response = self.client.head(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response["Content-Type"], "image/png")
+        # 테스트 클라이언트의 스트리밍 응답을 끝까지 읽어 파일 핸들을 정리한다.
+        self.assertEqual(b"".join(response.streaming_content), b"")
+        for method in ("post", "put", "patch", "delete"):
+            with self.subTest(method=method):
+                self.assertEqual(getattr(self.client, method)(url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
     # FIT-05 운영자 습득물 목록
     def test_fit05_lists_only_assigned_custody_with_returned_items(self):
