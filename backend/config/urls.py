@@ -17,7 +17,11 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
+from items.views import serve_found_item_photo
+
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('findback/v1/', include('items.urls')),
+    # 개발 환경에서 공개 습득물 사진 경로만 연결한다.
+    path('media/found_items/<path:photo_path>', serve_found_item_photo, name='found-item-photo'),
 ]

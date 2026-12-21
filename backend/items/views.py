@@ -1,6 +1,14 @@
+from pathlib import Path
+
+from django.conf import settings
+from django.core.exceptions import SuspiciousFileOperation
 from django.db import transaction
 from django.db.models import Q
+from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
+from django.utils._os import safe_join
+from django.views.decorators.http import require_safe
+from PIL import Image
 from rest_framework import serializers, status
 from rest_framework.exceptions import NotFound
 from rest_framework.generics import (
@@ -17,6 +25,7 @@ from common.choices import ItemCategory, ItemColor
 from custody.models import CustodySite
 
 from .choices import FoundItemStatus
+from .image_fields import FoundItemImageField
 from .models import FoundItem
 from .serializers import (
     FoundItemWriteSerializer,
@@ -26,6 +35,34 @@ from .serializers import (
 )
 
 from .permissions import IsCustodyOperator
+
+
+@require_safe
+def serve_found_item_photo(request, photo_path):
+    # 개발 서버에서만 공개 습득물 사진을 직접 제공한다.
+    if not settings.DEBUG:
+        raise Http404
+
+    try:
+        # 다른 업무 사진이나 상위 폴더의 파일에 접근할 수 없도록 경로를 제한한다.
+        root = (Path(settings.MEDIA_ROOT) / "found_items").resolve()
+        photo = Path(safe_join(root, photo_path)).resolve()
+        if not photo.is_relative_to(root) or not photo.is_file():
+            raise Http404
+
+        # 업로드 때 검증한 실제 이미지 형식으로 응답 Content-Type을 지정한다.
+        # 확장자가 실제 사진 형식과 달라도 이미지 응답으로 안전하게 제공한다.
+        with Image.open(photo) as image:
+            if image.format not in FoundItemImageField.ALLOWED_FORMATS:
+                raise Http404
+            content_type = Image.MIME[image.format]
+
+        return FileResponse(photo.open("rb"), content_type=content_type)
+    except (
+        SuspiciousFileOperation, OSError, SyntaxError, ValueError, RuntimeError, Image.DecompressionBombError,
+    ) as exc:
+        raise Http404 from exc
+
 
 class FoundItemListQuerySerializer(serializers.Serializer):
     """공개 목록과 운영자 목록이 공통으로 받는 검색 조건을 검증한다."""
