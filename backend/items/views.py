@@ -1,15 +1,25 @@
+from django.db import transaction
 from django.db.models import Q
-from rest_framework import serializers
+from django.shortcuts import get_object_or_404
+from rest_framework import serializers, status
 from rest_framework.exceptions import NotFound
-from rest_framework.generics import ListAPIView, RetrieveAPIView
+from rest_framework.generics import (
+    ListAPIView,
+    ListCreateAPIView,
+    RetrieveAPIView,
+    RetrieveUpdateAPIView,
+)
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
 
 from common.choices import ItemCategory, ItemColor
+from custody.models import CustodySite
 
 from .choices import FoundItemStatus
 from .models import FoundItem
 from .serializers import (
+    FoundItemWriteSerializer,
     OperatorFoundItemSerializer,
     PublicFoundItemDetailSerializer,
     PublicFoundItemListSerializer,
@@ -50,12 +60,58 @@ class FoundItemListPagination(PageNumberPagination):
             }) from exc
 
 
-class PublicFoundItemListView(ListAPIView):
-    # 공개 습득물 목록을 조회한다.
+class PublicFoundItemListView(ListCreateAPIView):
+    # FIT-01 공개 목록 조회와 FIT-03 운영자 등록이 같은 URL을 사용한다.
 
     permission_classes = [AllowAny]
     serializer_class = PublicFoundItemListSerializer
     pagination_class = FoundItemListPagination
+
+    def get_permissions(self):
+        # GET은 공개하고 POST는 담당 보관처가 배정된 활성 운영자에게 허용한다.
+        if self.request.method == "POST":
+            return [IsCustodyOperator()]
+        return super().get_permissions()
+
+    def get_serializer_class(self):
+        # 등록 요청은 쓰기 Serializer로 검증하고 목록은 공개 Serializer로 응답한다.
+        if self.request.method == "POST":
+            return FoundItemWriteSerializer
+        return super().get_serializer_class()
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # 등록과 보관처 비활성화가 동시에 진행되지 않도록 보관처 행을 잠근다.
+        with transaction.atomic():
+            custody_site = CustodySite.objects.select_for_update().get(
+                pk=request.user.custody_site_id,
+            )
+            if not custody_site.is_active:
+                return Response(
+                    {
+                        "code": "CUSTODY_SITE_INACTIVE",
+                        "message": "비활성 보관처에는 새 습득물을 등록할 수 없습니다.",
+                        "errors": {},
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # 등록자와 보관처는 로그인한 운영자를 기준으로 지정한다.
+            # 새 물품의 상태는 서버에서 STORED로 설정한다.
+            item = serializer.save(
+                registered_by=request.user,
+                custody_site=custody_site,
+                status=FoundItemStatus.STORED,
+            )
+
+        # 등록 성공 응답에는 운영자 업무에 필요한 비공개 정보도 함께 포함한다.
+        response_serializer = OperatorFoundItemSerializer(
+            item,
+            context=self.get_serializer_context(),
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
     def get_queryset(self):
         # URL에서 전달받은 검색 조건을 검사하고 DB 조회에 쓸 값을 꺼낸다.
@@ -92,20 +148,87 @@ class PublicFoundItemListView(ListAPIView):
         return items.order_by("-created_at", "-id")
 
 
-class PublicFoundItemDetailView(RetrieveAPIView):
-    # 공개 습득물 상세를 조회한다.
+class PublicFoundItemDetailView(RetrieveUpdateAPIView):
+    # FIT-02 공개 상세 조회와 FIT-04 운영자 부분 수정이 같은 URL을 사용한다.
 
     permission_classes = [AllowAny]
     serializer_class = PublicFoundItemDetailSerializer
+    http_method_names = ["get", "patch", "head", "options"]
 
-    # 공개 가능한 물품을 대상으로만 URL의 물품 ID를 찾는다.
-    # 보관처 정보도 함께 조회해 상세 응답을 구성할 때 사용한다.
-    queryset = FoundItem.objects.select_related("custody_site").filter(
-        status__in=[
-            FoundItemStatus.STORED,
-            FoundItemStatus.WAITING_PICKUP,
-        ],
-    )
+    def get_permissions(self):
+        # 상세 조회는 공개하고 부분 수정은 담당 보관처가 있는 활성 운영자에게 허용한다.
+        if self.request.method == "PATCH":
+            return [IsCustodyOperator()]
+        return super().get_permissions()
+
+    def get_serializer_class(self):
+        if self.request.method == "PATCH":
+            return FoundItemWriteSerializer
+        return super().get_serializer_class()
+
+    def get_queryset(self):
+        items = FoundItem.objects.select_related("custody_site")
+        if self.request.method == "PATCH":
+            # 타 보관처의 물품은 404로 처리하고 담당 물품은 모든 상태에서 찾아 검사한다.
+            # 비활성 보관처의 기존 물품도 수정 대상에 포함한다.
+            return items.filter(custody_site_id=self.request.user.custody_site_id)
+
+        # 공개 상세에서는 보관 중이거나 수령 대기인 물품만 조회한다.
+        return items.filter(
+            status__in=[
+                FoundItemStatus.STORED,
+                FoundItemStatus.WAITING_PICKUP,
+            ],
+        )
+
+    def partial_update(self, request, *args, **kwargs):
+        # 상태 확인부터 저장까지 물품 행을 잠가 동시 상태 변경과의 충돌을 방지한다.
+        with transaction.atomic():
+            item = get_object_or_404(
+                self.get_queryset().select_for_update(of=("self",)),
+                pk=self.kwargs["pk"],
+            )
+            self.check_object_permissions(request, item)
+
+            if item.status == FoundItemStatus.RETURNED:
+                return Response(
+                    {
+                        "code": "INVALID_STATUS_TRANSITION",
+                        "message": "반환 완료된 습득물은 수정할 수 없습니다.",
+                        "errors": {},
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # 요청에 포함된 등록 입력 필드만 검증하고 기존 값은 유지한다.
+            serializer = self.get_serializer(item, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+
+            # 수령 대기 중이거나 진행 중인 반환 신청이 있으면 보관 위치만 수정한다.
+            if set(serializer.validated_data) - {"storage_location"}:
+                # Claim 모델이 통합되면 DB 명세의 claims 역참조로 진행 중 신청을 조회한다.
+                claims = getattr(item, "claims", None)
+                has_active_claim = claims is not None and claims.filter(
+                    status__in=["PENDING", "APPROVED"],
+                ).exists()
+                if item.status == FoundItemStatus.WAITING_PICKUP or has_active_claim:
+                    return Response(
+                        {
+                            "code": "ACTIVE_CLAIM_EXISTS",
+                            "message": "반환 절차가 진행 중인 습득물은 보관 위치만 수정할 수 있습니다.",
+                            "errors": {},
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+            item = serializer.save()
+
+        # 수정 성공 응답은 운영자 상세와 동일한 형식으로 반환한다.
+        response_serializer = OperatorFoundItemSerializer(
+            item,
+            context=self.get_serializer_context(),
+        )
+        return Response(response_serializer.data, status=status.HTTP_200_OK)
 
 
 class OperatorFoundItemDetailView(RetrieveAPIView):
