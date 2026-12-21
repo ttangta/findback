@@ -3,6 +3,7 @@ Django==5.2.20
 django-cors-headers==4.9.0
 djangorestframework==3.16.1
 djangorestframework_simplejwt==5.5.1
+openai==3.74.1
 pillow==13.0.0
 psycopg==3.3.10
 psycopg-binary==3.3.10

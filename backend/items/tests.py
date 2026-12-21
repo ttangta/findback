@@ -1,10 +1,16 @@
+import base64
+import json
 from datetime import timedelta
 from io import BytesIO
+from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -12,6 +18,7 @@ from django.db import connection, connections, transaction
 from django.test import override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
+from openai import APITimeoutError, OpenAIError, RateLimitError
 from PIL import Image
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
@@ -687,3 +694,271 @@ class FoundItemConcurrencyTest(APITransactionTestCase):
         item.refresh_from_db()
         self.assertEqual(item.status, FoundItemStatus.RETURNED)
         self.assertEqual(item.storage_location, "A-03")
+
+
+@override_settings(
+    GMS_API_KEY="test-only-key",
+    GMS_BASE_URL="https://gms.ssafy.io/gmsapi/api.openai.com/v1",
+    GMS_IMAGE_MODEL="gpt-5.4-mini",
+    GMS_IMAGE_TIMEOUT_SECONDS=30,
+    GMS_IMAGE_RATE="5/min",
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "mch02-tests"}},
+)
+class FoundItemImageAnalysisTest(APITestCase):
+    """외부 GMS 호출은 대체 응답으로 검증하고 실제 API 비용과 데이터를 보호한다."""
+
+    @classmethod
+    def setUpTestData(cls):
+        site = CustodySite.objects.create(name="AI 테스트 보관처", address="학생회관")
+        cls.operator = User.objects.create_user(username="ai_operator", role=UserRole.OPERATOR, custody_site=site)
+        cls.other_operator = User.objects.create_user(username="ai_other_operator", role=UserRole.OPERATOR, custody_site=site)
+        cls.disabled_operator = User.objects.create_user(
+            username="ai_disabled_operator", role=UserRole.OPERATOR, custody_site=site, is_active=False,
+        )
+        cls.user = User.objects.create_user(username="ai_user", role=UserRole.USER)
+        cls.admin = User.objects.create_superuser(username="ai_admin", password="test-password")
+
+    def setUp(self):
+        self.url = reverse("items:item-analyze-image")
+        self.client.force_authenticate(self.operator)
+        cache.clear()
+        self.media_root = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=self.media_root))
+        self.gms_client = self.enterContext(patch("items.image_analysis.OpenAI"))
+        self.completions = self.gms_client.return_value.__enter__.return_value.chat.completions.create
+        self.expected = {
+            "category": ItemCategory.TUMBLER,
+            "color": ItemColor.BLUE,
+            "custom_color": "",
+            "shape": "손잡이가 달린 병",
+            "public_features": "파란색 물병",
+        }
+        self.set_ai_result(self.expected)
+
+    def set_ai_result(self, data):
+        if isinstance(data, dict):
+            data = {"target_status": "SINGLE_ITEM", **data}
+        self.set_ai_content(json.dumps(data, ensure_ascii=False))
+
+    def set_ai_content(self, content):
+        # SDK의 실제 Chat Completions 응답 구조를 모사한다.
+        self.completions.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        )
+
+    def photo(self, image_format="PNG"):
+        return SimpleUploadedFile("test-photo.png", image_bytes(image_format), content_type="image/png")
+
+    def analyze(self):
+        return self.client.post(self.url, {"image": self.photo()}, format="multipart")
+
+    def test_mch02_returns_only_public_fields_without_saving(self):
+        content = BytesIO()
+        exif = Image.Exif()
+        exif[270] = "Test private metadata"
+        Image.new("RGB", (1400, 900), "blue").save(content, format="JPEG", exif=exif)
+        upload = SimpleUploadedFile("bottle.jpg", content.getvalue(), content_type="image/jpeg")
+        self.set_ai_result({**self.expected, "private_features": "비공개", "found_location": "추측한 장소"})
+
+        response = self.client.post(self.url, {"image": upload}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data, self.expected)
+        self.assertFalse(FoundItem.objects.exists())
+        self.assertEqual(list(Path(self.media_root).iterdir()), [])
+
+        self.gms_client.assert_called_once_with(
+            api_key="test-only-key", base_url="https://gms.ssafy.io/gmsapi/api.openai.com/v1",
+            timeout=30, max_retries=0,
+        )
+        self.completions.assert_called_once()
+        arguments = self.completions.call_args.kwargs
+        self.assertEqual(arguments["model"], "gpt-5.4-mini")
+        response_format = arguments["response_format"]
+        self.assertEqual(response_format["type"], "json_schema")
+        self.assertTrue(response_format["json_schema"]["strict"])
+        schema = response_format["json_schema"]["schema"]
+        self.assertIn("target_status", schema["required"])
+        self.assertFalse(schema["additionalProperties"])
+        image_input = arguments["messages"][1]["content"][1]["image_url"]
+        self.assertEqual(image_input["detail"], "high")
+        data_url = image_input["url"]
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+        image_data = base64.b64decode(data_url.split(",", 1)[1])
+        with Image.open(BytesIO(image_data)) as image:
+            self.assertLessEqual(max(image.size), 1024)
+            self.assertFalse(image.getexif())
+
+    def test_mch02_requires_active_operator(self):
+        self.client.force_authenticate(user=None)
+        response = self.analyze()
+        self.assertIn(response.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+        for user in (self.user, self.admin, self.disabled_operator, User(role=UserRole.OPERATOR)):
+            with self.subTest(user=user.username):
+                self.client.force_authenticate(user)
+                response = self.analyze()
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.gms_client.assert_not_called()
+
+    def test_mch02_requires_exactly_one_photo(self):
+        cases = [
+            {},
+            {"image": [self.photo(), self.photo()]},
+            {"image": self.photo(), "extra": self.photo()},
+        ]
+        for data in cases:
+            with self.subTest(fields=list(data.keys())):
+                response = self.client.post(self.url, data, format="multipart")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                self.assertEqual(response.data["code"], "VALIDATION_ERROR")
+                self.assertIn("image", response.data["errors"])
+        self.gms_client.assert_not_called()
+
+    def test_mch02_accepts_only_multipart(self):
+        response = self.client.post(self.url, {"image": "not-a-file"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, response.data)
+        self.assertEqual(response.data["code"], "UNSUPPORTED_MEDIA_TYPE")
+        self.gms_client.assert_not_called()
+
+    def test_mch02_accepts_jpeg_png_and_webp(self):
+        for image_format in ("JPEG", "PNG", "WEBP"):
+            with self.subTest(image_format=image_format):
+                response = self.client.post(self.url, {"image": self.photo(image_format)}, format="multipart")
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(self.completions.call_count, 3)
+
+    def test_mch02_rejects_large_unsupported_and_corrupted_photos(self):
+        cases = [
+            (b"x" * (5 * 1024 * 1024 + 1), status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "FILE_TOO_LARGE"),
+            (image_bytes("GIF"), status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE"),
+            (image_bytes("PNG")[:-24], status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR"),
+        ]
+        for raw, expected_status, code in cases:
+            with self.subTest(code=code):
+                upload = SimpleUploadedFile("test.png", raw, content_type="image/png")
+                response = self.client.post(self.url, {"image": upload}, format="multipart")
+                self.assertEqual(response.status_code, expected_status, response.data)
+                self.assertEqual(response.data["code"], code)
+        self.gms_client.assert_not_called()
+
+    def test_mch02_normalizes_custom_color(self):
+        self.set_ai_result({**self.expected, "custom_color": "잘못된 직접 입력 색상"})
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["custom_color"], "")
+        self.set_ai_result({**self.expected, "color": ItemColor.OTHER, "custom_color": "  민트색  "})
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["custom_color"], "민트색")
+
+    @override_settings(GMS_IMAGE_RATE="20/min")
+    def test_mch02_invalid_ai_results_return_unavailable(self):
+        missing_field = self.expected.copy()
+        missing_field.pop("shape")
+        invalid_results = (
+            {**self.expected, "category": "INVALID"},
+            {**self.expected, "color": "INVALID"},
+            {**self.expected, "color": ItemColor.OTHER, "custom_color": " "},
+            missing_field,
+            [self.expected],
+        )
+        for result in invalid_results:
+            with self.subTest(result=result):
+                self.set_ai_result(result)
+                response = self.analyze()
+                self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+                self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+                self.assertEqual(response.data["errors"], {})
+        self.set_ai_content("not a JSON response")
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+        self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+        self.assertFalse(FoundItem.objects.exists())
+
+    def test_mch02_ambiguous_or_absent_target_requires_retake(self):
+        for target_status, expected_message in (
+            ("MULTIPLE_ITEMS", "여러 물품"),
+            ("NO_ITEM", "실제 습득물"),
+            ("INSUFFICIENT_IMAGE", "선명하게"),
+        ):
+            with self.subTest(target_status=target_status):
+                # AI가 불확실한 대상에 다른 필드를 채워도 폼에 잘못된 제안값을 전달하지 않는다.
+                self.set_ai_result({**self.expected, "target_status": target_status})
+                response = self.analyze()
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                self.assertEqual(response.data["code"], "VALIDATION_ERROR")
+                self.assertIn(expected_message, response.data["errors"]["image"][0])
+                self.assertNotIn("category", response.data)
+        self.assertFalse(FoundItem.objects.exists())
+        self.assertEqual(list(Path(self.media_root).iterdir()), [])
+
+    def test_mch02_unknown_category_or_color_of_single_item_is_allowed(self):
+        self.set_ai_result({
+            **self.expected, "category": ItemCategory.OTHER, "color": ItemColor.UNKNOWN,
+            "shape": "", "public_features": "",
+        })
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["category"], ItemCategory.OTHER)
+        self.assertEqual(response.data["color"], ItemColor.UNKNOWN)
+        self.assertEqual(response.data["shape"], "")
+        self.assertNotIn("target_status", response.data)
+
+    def test_mch02_missing_or_invalid_target_decision_returns_unavailable(self):
+        for result in (self.expected, {**self.expected, "target_status": "INVALID"}, {**self.expected, "target_status": None}):
+            with self.subTest(result=result):
+                self.set_ai_content(json.dumps(result, ensure_ascii=False))
+                response = self.analyze()
+                self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+                self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+
+    def test_mch02_external_service_failure_is_sanitized(self):
+        self.completions.side_effect = OpenAIError("provider error with private internal details")
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+        self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+        self.assertNotIn("provider error", str(response.data))
+
+    def test_mch02_provider_timeout_returns_unavailable(self):
+        self.completions.side_effect = APITimeoutError(request=Mock(headers={}))
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+        self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+        self.assertNotIn("Request timed out", str(response.data))
+
+    def test_mch02_provider_rate_limit_returns_429(self):
+        provider_response = Mock(
+            status_code=429, headers={}, request=Mock(headers={}), history=[], next_request=None,
+        )
+        self.completions.side_effect = RateLimitError(
+            "private provider message", response=provider_response, body=None,
+        )
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS, response.data)
+        self.assertEqual(response.data["code"], "RATE_LIMIT_EXCEEDED")
+        self.assertNotIn("private provider message", str(response.data))
+
+    @override_settings(GMS_API_KEY="")
+    def test_mch02_missing_gms_key_returns_unavailable(self):
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE, response.data)
+        self.assertEqual(response.data["code"], "AI_SERVICE_UNAVAILABLE")
+        self.gms_client.assert_not_called()
+
+    @override_settings(GMS_IMAGE_RATE="2/min")
+    def test_mch02_rate_limit_is_per_operator(self):
+        self.assertEqual(self.analyze().status_code, status.HTTP_200_OK)
+        self.assertEqual(self.analyze().status_code, status.HTTP_200_OK)
+        response = self.analyze()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS, response.data)
+        self.assertEqual(response.data["code"], "RATE_LIMIT_EXCEEDED")
+        self.assertIn("Retry-After", response.headers)
+        self.client.force_authenticate(self.other_operator)
+        self.assertEqual(self.analyze().status_code, status.HTTP_200_OK)
+        self.assertEqual(self.completions.call_count, 3)
+
+    def test_mch02_only_supports_post(self):
+        for method in ("get", "put", "patch", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.gms_client.assert_not_called()
