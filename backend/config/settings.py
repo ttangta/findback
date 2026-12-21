@@ -45,7 +45,10 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
+    'custody',
+    'accounts',
 ]
 
 MIDDLEWARE = [
@@ -140,3 +143,6 @@ CORS_ALLOWED_ORIGINS = [
     for origin in os.getenv("DJANGO_CORS_ALLOWED_ORIGINS", "").split(",")
     if origin.strip()
 ]
+
+# FindBack에서 사용할 사용자 모델 지정
+AUTH_USER_MODEL = 'accounts.User'
