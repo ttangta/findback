@@ -36,7 +36,7 @@ class PublicFoundItemListQuerySerializer(FoundItemListQuerySerializer):
     custody_site = serializers.IntegerField(min_value=1, required=False)
 
 class FoundItemListPagination(PageNumberPagination):
-    # 공개 습득물 목록을 한 페이지에 10건씩 반환한다.
+    # 공개·운영자 습득물 목록을 한 페이지에 10건씩 반환한다.
 
     page_size = 10
 
@@ -125,6 +125,7 @@ class OperatorFoundItemDetailView(RetrieveAPIView):
 class OperatorFoundItemListView(ListAPIView):
     """FIT-05 담당 보관처의 습득물 목록을 운영자에게 보여준다."""
 
+    # 내부 보관 위치와 비공개 특징은 담당 보관처가 있는 활성 운영자만 볼 수 있다.
     permission_classes = [IsCustodyOperator]
     serializer_class = OperatorFoundItemSerializer
     pagination_class = FoundItemListPagination
@@ -138,14 +139,15 @@ class OperatorFoundItemListView(ListAPIView):
         filters.pop("page", None)
         search = filters.pop("search", "")
 
-        # URL에 어떤 값이 들어와도 조회 범위는 로그인한 운영자의 보관처로 제한한다.
+        # 요청의 보관처 값은 무시하고 운영자의 담당 보관처로만 제한한다.
+        # 비활성 보관처의 기존 물품과 반환 완료 물품도 조회할 수 있다.
         items = FoundItem.objects.select_related("custody_site").filter(
             custody_site_id=self.request.user.custody_site_id,
             **filters,
         )
 
         if search:
-            # 세 필드 중 한 곳에라도 검색어가 들어 있으면 결과에 포함한다.
+            # 공개 특징, 습득 장소, 내부 보관 위치 중 하나라도 검색어를 포함하면 조회한다.
             items = items.filter(
                 Q(public_features__icontains=search)
                 | Q(found_location__icontains=search)
