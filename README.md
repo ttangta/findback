@@ -60,7 +60,7 @@ cp .env.example .env
 Secret Key 생성
 
 ```bash
-python -c "import secretsl; print(secrets.token_urlsafe(50))"
+python -c "import secrets; print(secrets.token_urlsafe(50))"
 ```
 macOS에서는 필요에 따라 python3 명령어를 사용합니다.
 
