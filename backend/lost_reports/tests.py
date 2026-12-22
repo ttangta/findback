@@ -1,20 +1,22 @@
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError
+from django.db import IntegrityError, connection, connections, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import override_settings
+from django.test import override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from accounts.models import AuthSession, User, UserRole
@@ -24,6 +26,7 @@ from custody.models import CustodySite
 from .choices import LostReportStatus
 from .models import LostReport
 from .serializers import LostReportWriteSerializer
+from .services import InvalidReportStatusTransition, cancel_report, resolve_report
 
 
 def image_bytes(image_format="PNG"):
@@ -76,6 +79,12 @@ class LostReportAPITest(APITestCase):
 
     def detail_url(self, report_id):
         return reverse("lost_reports:report-detail", args=[report_id])
+
+    def resolve_url(self, report_id):
+        return reverse("lost_reports:report-resolve", args=[report_id])
+
+    def cancel_url(self, report_id):
+        return reverse("lost_reports:report-cancel", args=[report_id])
 
     def create_report(self, **overrides):
         values = {"user": self.user, **self.payload}
@@ -458,13 +467,438 @@ class LostReportAPITest(APITestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(b"".join(response.streaming_content), image_bytes())
 
+    def test_lrt04_partially_updates_only_client_writable_fields(self):
+        report = self.create_report(color=ItemColor.BLACK, shape="접이식", lost_at=timezone.now())
+        created_at = report.created_at
+        original_time = report.lost_at
+        original_updated_at = report.updated_at - timedelta(days=1)
+        LostReport.objects.filter(pk=report.pk).update(updated_at=original_updated_at)
+        response = self.client.patch(self.detail_url(report.pk), {
+            "description": "검정 손잡이", "lost_location": "2층 복도",
+            "user": self.other_user.pk, "status": LostReportStatus.CANCELED,
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        report.refresh_from_db()
+        self.assertEqual(report.description, "검정 손잡이")
+        self.assertEqual(report.lost_location, "2층 복도")
+        self.assertEqual(report.category, ItemCategory.UMBRELLA)
+        self.assertEqual(report.color, ItemColor.BLACK)
+        self.assertEqual(report.shape, "접이식")
+        self.assertEqual(report.lost_at, original_time)
+        self.assertEqual(report.user_id, self.user.pk)
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+        self.assertEqual(report.created_at, created_at)
+        self.assertGreater(report.updated_at, original_updated_at)
+        self.assertEqual(response.data, self.client.get(self.detail_url(report.pk)).data)
+
+    def test_lrt04_validates_merged_identification_fields_and_preserves_existing_data_on_error(self):
+        report = self.create_report()
+        url = self.detail_url(report.pk)
+        response = self.client.patch(url, {"category": ItemCategory.TUMBLER}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["description"], self.payload["description"])
+        for values in ({"description": "  "}, {"description": "", "color": "UNKNOWN"}):
+            with self.subTest(values=values):
+                response = self.client.patch(url, values, format="json")
+                self.assert_error(response, 400, "VALIDATION_ERROR")
+                self.assertIn("non_field_errors", response.data["errors"])
+                report.refresh_from_db()
+                self.assertEqual(report.description, self.payload["description"])
+        response = self.client.patch(url, {"description": "", "lost_location": "도서관"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["description"], "")
+        self.assertEqual(response.data["lost_location"], "도서관")
+
+    def test_lrt04_normalizes_color_using_existing_values(self):
+        report = self.create_report(color=ItemColor.OTHER, custom_color="민트색")
+        url = self.detail_url(report.pk)
+        response = self.client.patch(url, {"shape": "접이식"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["custom_color"], "민트색")
+        response = self.client.patch(url, {"custom_color": "  하늘색  "}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["color"], ItemColor.OTHER)
+        self.assertEqual(response.data["custom_color"], "하늘색")
+        response = self.client.patch(url, {"custom_color": "  "}, format="json")
+        self.assert_error(response, 400, "VALIDATION_ERROR")
+        self.assertIn("custom_color", response.data["errors"])
+        response = self.client.patch(url, {"color": ItemColor.BLACK}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["custom_color"], "")
+        response = self.client.patch(url, {"color": ItemColor.OTHER}, format="json")
+        self.assert_error(response, 400, "VALIDATION_ERROR")
+        response = self.client.patch(url, {"color": ""}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["color"], ItemColor.UNKNOWN)
+
+    def test_lrt04_allows_null_lost_at_only_with_other_identification(self):
+        report = self.create_report(description="", lost_at=timezone.now())
+        url = self.detail_url(report.pk)
+        self.assert_error(self.client.patch(url, {"lost_at": None}, format="json"), 400, "VALIDATION_ERROR")
+        response = self.client.patch(url, {"lost_at": None, "shape": "접이식"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIsNone(response.data["lost_at"])
+        self.assertEqual(response.data["shape"], "접이식")
+
+    def test_lrt04_requires_owner_and_valid_authentication(self):
+        report = self.create_report()
+        url = self.detail_url(report.pk)
+        values = {"description": "수정 시도"}
+        self.authenticate()
+        self.assert_error(self.client.patch(url, values, format="json"), 401, "AUTHENTICATION_REQUIRED")
+        for user in (self.operator, self.admin, self.other_user):
+            with self.subTest(user=user.username):
+                _, access, _ = self.issue_tokens(user)
+                self.authenticate(access)
+                code = 404 if user == self.other_user else 403
+                error = "RESOURCE_NOT_FOUND" if code == 404 else "PERMISSION_DENIED"
+                self.assert_error(self.client.patch(url, values, format="json"), code, error)
+        self.authenticate(self.access)
+        self.assert_error(self.client.patch(self.detail_url(report.pk + 999), values, format="json"),
+                          404, "RESOURCE_NOT_FOUND")
+        self.session.revoked_at = timezone.now()
+        self.session.save(update_fields=["revoked_at"])
+        self.assert_error(self.client.patch(url, values, format="json"), 401, "INVALID_TOKEN")
+        report.refresh_from_db()
+        self.assertEqual(report.description, self.payload["description"])
+
+    def test_lrt04_rejects_closed_reports(self):
+        for closed_status in (LostReportStatus.RESOLVED, LostReportStatus.CANCELED):
+            with self.subTest(status=closed_status):
+                report = self.create_report(status=closed_status)
+                response = self.client.patch(self.detail_url(report.pk), {
+                    "description": "수정 시도",
+                }, format="json")
+                self.assert_error(response, 409, "INVALID_STATUS_TRANSITION")
+                report.refresh_from_db()
+                self.assertEqual(report.description, self.payload["description"])
+                self.assertEqual(report.status, closed_status)
+
+    def test_lrt04_rejects_active_claim_using_claims_reverse_relation(self):
+        report = self.create_report()
+        # Claim 모델이 통합되기 전에도 명세의 역참조 및 상태 조건을 검증한다.
+        with patch.object(LostReport, "claims", create=True) as claims:
+            claims.filter.return_value.exists.return_value = True
+            response = self.client.patch(self.detail_url(report.pk), {
+                "description": "수정 시도",
+            }, format="json")
+            self.assert_error(response, 409, "ACTIVE_CLAIM_EXISTS")
+            claims.filter.assert_called_once_with(status__in=["PENDING", "APPROVED"])
+        report.refresh_from_db()
+        self.assertEqual(report.description, self.payload["description"])
+
+    def test_lrt04_preserves_omitted_photo_and_replaces_it_after_database_commit(self):
+        report, _ = self.create_with_photo()
+        url = self.detail_url(report.pk)
+        old_name = report.image.name
+        old_path = Path(report.image.path)
+        response = self.client.patch(url, {"lost_location": "도서관"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        report.refresh_from_db()
+        self.assertEqual(report.image.name, old_name)
+        self.assertTrue(old_path.is_file())
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.patch(url, {"image": self.photo("JPEG")}, format="multipart")
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(old_path.is_file())
+            report.refresh_from_db()
+            self.assertNotEqual(report.image.name, old_name)
+            self.assertEqual(Path(report.image.path).read_bytes(), image_bytes("JPEG"))
+        self.assertFalse(old_path.exists())
+        self.assertEqual(urlsplit(response.data["image"]).path, self.image_url(report.pk))
+        image_response = self.client.get(self.image_url(report.pk))
+        self.assertEqual(image_response.status_code, 200)
+        self.assertEqual(image_response["Content-Type"], "image/jpeg")
+        self.assertEqual(b"".join(image_response.streaming_content), image_bytes("JPEG"))
+
+    def test_lrt04_rejects_invalid_image_replacements_without_changing_old_photo(self):
+        report, _ = self.create_with_photo()
+        url = self.detail_url(report.pk)
+        old_name = report.image.name
+        old_path = Path(report.image.path)
+        cases = (
+            ({"image": None}, "json", 400, "VALIDATION_ERROR"),
+            ({"image": [self.photo(), self.photo()]}, "multipart", 400, "VALIDATION_ERROR"),
+            ({"other": self.photo()}, "multipart", 400, "VALIDATION_ERROR"),
+            ({"image": SimpleUploadedFile("large.png", b"x" * (5 * 1024 * 1024 + 1))},
+             "multipart", 413, "FILE_TOO_LARGE"),
+            ({"image": self.photo("GIF")}, "multipart", 415, "UNSUPPORTED_MEDIA_TYPE"),
+            ({"image": SimpleUploadedFile("broken.png", image_bytes()[:-24])},
+             "multipart", 400, "VALIDATION_ERROR"),
+        )
+        for values, request_format, code, error in cases:
+            with self.subTest(code=code, error=error):
+                self.assert_error(self.client.patch(url, values, format=request_format), code, error)
+                report.refresh_from_db()
+                self.assertEqual(report.image.name, old_name)
+                self.assertEqual(old_path.read_bytes(), image_bytes())
+        self.assertEqual([path for path in self.private_root.rglob("*") if path.is_file()], [old_path])
+
+    def test_lrt04_rolls_back_image_replacement_on_database_failure(self):
+        report, _ = self.create_with_photo()
+        old_name = report.image.name
+        old_path = Path(report.image.path)
+        with patch.object(LostReport, "save", side_effect=IntegrityError("test failure")):
+            with self.assertRaises(IntegrityError):
+                self.client.patch(self.detail_url(report.pk), {"image": self.photo("JPEG")}, format="multipart")
+        report.refresh_from_db()
+        self.assertEqual(report.image.name, old_name)
+        self.assertEqual(old_path.read_bytes(), image_bytes())
+        self.assertEqual([path for path in self.private_root.rglob("*") if path.is_file()], [old_path])
+
+    def test_lrt04_integrates_with_merged_login_and_logout_apis(self):
+        report = self.create_report()
+        self.user.set_password("reporter-test-password")
+        self.user.save(update_fields=["password"])
+        self.authenticate()
+        login = self.client.post(reverse("accounts:login"), {
+            "username": self.user.username, "password": "reporter-test-password",
+        }, format="json")
+        self.assertEqual(login.status_code, 200, login.data)
+        self.authenticate(login.data["access"])
+        response = self.client.patch(self.detail_url(report.pk), {"shape": "접이식"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        logout = self.client.post(reverse("accounts:logout"), {"refresh": login.data["refresh"]}, format="json")
+        self.assertEqual(logout.status_code, 204, logout.data)
+        self.assert_error(self.client.patch(self.detail_url(report.pk), {"shape": "변경"}, format="json"),
+                          401, "INVALID_TOKEN")
+
+    def test_lrt05_resolves_owned_report_and_preserves_report_and_photo(self):
+        report, _ = self.create_with_photo()
+        report.description = "기존 분실 신고"
+        report.lost_location = "학생회관"
+        report.save(update_fields=["description", "lost_location", "updated_at"])
+        original_updated_at = timezone.now() - timedelta(days=1)
+        LostReport.objects.filter(pk=report.pk).update(updated_at=original_updated_at)
+        old_image_name = report.image.name
+        old_created_at = report.created_at
+
+        response = self.client.post(self.resolve_url(report.pk))
+        self.assertEqual(response.status_code, 200, response.data)
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+        self.assertEqual(response.data["status"], LostReportStatus.RESOLVED)
+        self.assertEqual(report.user_id, self.user.pk)
+        self.assertEqual(report.description, "기존 분실 신고")
+        self.assertEqual(report.lost_location, "학생회관")
+        self.assertEqual(report.image.name, old_image_name)
+        self.assertEqual(report.created_at, old_created_at)
+        self.assertGreater(report.updated_at, original_updated_at)
+        self.assertEqual(response.data, self.client.get(self.detail_url(report.pk)).data)
+
+        listed = self.client.get(self.url, {"status": LostReportStatus.RESOLVED})
+        self.assertEqual(self.result_ids(listed), [report.pk])
+        photo = self.client.get(self.image_url(report.pk))
+        self.assertEqual(photo.status_code, 200)
+        self.assertEqual(b"".join(photo.streaming_content), image_bytes())
+
+    def test_lrt05_repeated_request_preserves_updated_at_and_response(self):
+        report = self.create_report()
+        url = self.resolve_url(report.pk)
+        first = self.client.post(url)
+        self.assertEqual(first.status_code, 200, first.data)
+        report.refresh_from_db()
+        resolved_at = report.updated_at
+
+        second = self.client.post(url)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data, first.data)
+        report.refresh_from_db()
+        self.assertEqual(report.updated_at, resolved_at)
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+        self.assertEqual(LostReport.objects.count(), 1)
+
+    def test_lrt05_rejects_canceled_report_without_modification(self):
+        report = self.create_report(status=LostReportStatus.CANCELED)
+        previous_updated_at = report.updated_at
+        response = self.client.post(self.resolve_url(report.pk))
+        self.assert_error(response, 409, "INVALID_STATUS_TRANSITION")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.CANCELED)
+        self.assertEqual(report.updated_at, previous_updated_at)
+
+    def test_lrt05_rejects_active_claim_and_preserves_report(self):
+        report = self.create_report()
+        previous_updated_at = report.updated_at
+        with patch.object(LostReport, "claims", create=True) as claims:
+            claims.filter.return_value.exists.return_value = True
+            response = self.client.post(self.resolve_url(report.pk))
+            self.assert_error(response, 409, "ACTIVE_CLAIM_EXISTS")
+            claims.filter.assert_called_once_with(status__in=["PENDING", "APPROVED"])
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+        self.assertEqual(report.updated_at, previous_updated_at)
+
+    def test_lrt05_requires_owner_and_valid_authentication(self):
+        report = self.create_report()
+        url = self.resolve_url(report.pk)
+        self.authenticate()
+        self.assert_error(self.client.post(url), 401, "AUTHENTICATION_REQUIRED")
+        for user in (self.operator, self.admin, self.other_user):
+            with self.subTest(user=user.username):
+                _, access, _ = self.issue_tokens(user)
+                self.authenticate(access)
+                code = 404 if user == self.other_user else 403
+                error = "RESOURCE_NOT_FOUND" if code == 404 else "PERMISSION_DENIED"
+                self.assert_error(self.client.post(url), code, error)
+        self.authenticate(self.access)
+        self.assert_error(self.client.post(self.resolve_url(report.pk + 999)), 404, "RESOURCE_NOT_FOUND")
+        self.session.revoked_at = timezone.now()
+        self.session.save(update_fields=["revoked_at"])
+        self.assert_error(self.client.post(url), 401, "INVALID_TOKEN")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+
+    def test_lrt05_supports_only_post_action(self):
+        report = self.create_report()
+        url = self.resolve_url(report.pk)
+        for method in ("get", "put", "patch", "delete"):
+            with self.subTest(method=method):
+                self.assert_error(getattr(self.client, method)(url), 405, "METHOD_NOT_ALLOWED")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+
+    def test_resolve_report_service_allows_claim_completion_without_direct_action_validation(self):
+        report = self.create_report()
+        # Claim 완료 서비스는 이미 승인된 신청을 자체 검증한 뒤 종료 서비스를 호출한다.
+        with transaction.atomic(), patch.object(LostReport, "claims", create=True) as claims:
+            claims.filter.return_value.exists.return_value = True
+            locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+            result = resolve_report(locked_report)
+            self.assertEqual(result.status, LostReportStatus.RESOLVED)
+            claims.filter.assert_not_called()
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+
+    def test_resolve_report_service_rejects_invalid_status_transitions(self):
+        for closed_status in (LostReportStatus.CANCELED, LostReportStatus.RESOLVED):
+            with self.subTest(status=closed_status):
+                report = self.create_report(status=closed_status)
+                original_updated_at = report.updated_at
+                with transaction.atomic():
+                    locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+                    with self.assertRaises(InvalidReportStatusTransition):
+                        resolve_report(locked_report)
+                report.refresh_from_db()
+                self.assertEqual(report.status, closed_status)
+                self.assertEqual(report.updated_at, original_updated_at)
+
+    def test_lrt06_cancels_owned_report_and_preserves_report_and_photo(self):
+        report, _ = self.create_with_photo()
+        report.description = "기존 분실 신고"
+        report.lost_location = "도서관"
+        report.save(update_fields=["description", "lost_location", "updated_at"])
+        original_updated_at = timezone.now() - timedelta(days=1)
+        LostReport.objects.filter(pk=report.pk).update(updated_at=original_updated_at)
+        old_image_name = report.image.name
+        old_created_at = report.created_at
+
+        response = self.client.post(self.cancel_url(report.pk))
+        self.assertEqual(response.status_code, 200, response.data)
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.CANCELED)
+        self.assertEqual(response.data["status"], LostReportStatus.CANCELED)
+        self.assertEqual(report.user_id, self.user.pk)
+        self.assertEqual(report.description, "기존 분실 신고")
+        self.assertEqual(report.lost_location, "도서관")
+        self.assertEqual(report.image.name, old_image_name)
+        self.assertEqual(report.created_at, old_created_at)
+        self.assertGreater(report.updated_at, original_updated_at)
+        self.assertEqual(response.data, self.client.get(self.detail_url(report.pk)).data)
+
+        listed = self.client.get(self.url, {"status": LostReportStatus.CANCELED})
+        self.assertEqual(self.result_ids(listed), [report.pk])
+        photo = self.client.get(self.image_url(report.pk))
+        self.assertEqual(photo.status_code, 200)
+        self.assertEqual(b"".join(photo.streaming_content), image_bytes())
+
+    def test_lrt06_repeated_request_preserves_updated_at_and_response(self):
+        report = self.create_report()
+        url = self.cancel_url(report.pk)
+        first = self.client.post(url)
+        self.assertEqual(first.status_code, 200, first.data)
+        report.refresh_from_db()
+        canceled_at = report.updated_at
+
+        second = self.client.post(url)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data, first.data)
+        report.refresh_from_db()
+        self.assertEqual(report.updated_at, canceled_at)
+        self.assertEqual(report.status, LostReportStatus.CANCELED)
+        self.assertEqual(LostReport.objects.count(), 1)
+
+    def test_lrt06_rejects_resolved_report_without_modification(self):
+        report = self.create_report(status=LostReportStatus.RESOLVED)
+        previous_updated_at = report.updated_at
+        response = self.client.post(self.cancel_url(report.pk))
+        self.assert_error(response, 409, "INVALID_STATUS_TRANSITION")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+        self.assertEqual(report.updated_at, previous_updated_at)
+
+    def test_lrt06_rejects_active_claim_and_preserves_report(self):
+        report = self.create_report()
+        previous_updated_at = report.updated_at
+        with patch.object(LostReport, "claims", create=True) as claims:
+            claims.filter.return_value.exists.return_value = True
+            response = self.client.post(self.cancel_url(report.pk))
+            self.assert_error(response, 409, "ACTIVE_CLAIM_EXISTS")
+            claims.filter.assert_called_once_with(status__in=["PENDING", "APPROVED"])
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+        self.assertEqual(report.updated_at, previous_updated_at)
+
+    def test_lrt06_requires_owner_and_valid_authentication(self):
+        report = self.create_report()
+        url = self.cancel_url(report.pk)
+        self.authenticate()
+        self.assert_error(self.client.post(url), 401, "AUTHENTICATION_REQUIRED")
+        for user in (self.operator, self.admin, self.other_user):
+            with self.subTest(user=user.username):
+                _, access, _ = self.issue_tokens(user)
+                self.authenticate(access)
+                code = 404 if user == self.other_user else 403
+                error = "RESOURCE_NOT_FOUND" if code == 404 else "PERMISSION_DENIED"
+                self.assert_error(self.client.post(url), code, error)
+        self.authenticate(self.access)
+        self.assert_error(self.client.post(self.cancel_url(report.pk + 999)), 404, "RESOURCE_NOT_FOUND")
+        self.session.revoked_at = timezone.now()
+        self.session.save(update_fields=["revoked_at"])
+        self.assert_error(self.client.post(url), 401, "INVALID_TOKEN")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+
+    def test_lrt06_supports_only_post_action(self):
+        report = self.create_report()
+        url = self.cancel_url(report.pk)
+        for method in ("get", "put", "patch", "delete"):
+            with self.subTest(method=method):
+                self.assert_error(getattr(self.client, method)(url), 405, "METHOD_NOT_ALLOWED")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+
+    def test_cancel_report_service_rejects_invalid_status_transitions(self):
+        for closed_status in (LostReportStatus.RESOLVED, LostReportStatus.CANCELED):
+            with self.subTest(status=closed_status):
+                report = self.create_report(status=closed_status)
+                original_updated_at = report.updated_at
+                with transaction.atomic():
+                    locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+                    with self.assertRaises(InvalidReportStatusTransition):
+                        cancel_report(locked_report)
+                report.refresh_from_db()
+                self.assertEqual(report.status, closed_status)
+                self.assertEqual(report.updated_at, original_updated_at)
+
     def test_report_and_image_allow_only_supported_methods(self):
         report, _ = self.create_with_photo()
         detail_url = self.detail_url(report.pk)
         image_url = self.image_url(report.pk)
         for method, url in (
             ("put", self.url), ("patch", self.url), ("delete", self.url),
-            ("post", detail_url), ("put", detail_url), ("patch", detail_url), ("delete", detail_url),
+            ("post", detail_url), ("put", detail_url), ("delete", detail_url),
             ("post", image_url), ("patch", image_url),
         ):
             with self.subTest(method=method, url=url):
@@ -489,3 +923,157 @@ class LostReportAPITest(APITestCase):
         LostReport.objects.create(user=self.other_user, **self.payload)
         with self.assertRaises(ProtectedError):
             self.other_user.delete()
+
+
+class LostReportConcurrencyTest(APITransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_lrt04_rechecks_status_after_concurrent_report_closure(self):
+        user = User.objects.create_user(username="concurrent_reporter")
+        report = LostReport.objects.create(user=user, category=ItemCategory.UMBRELLA, description="기존 설명")
+        lock_query_started = Event()
+        finished = Event()
+        results = Queue()
+
+        def observe_lock(execute, sql, params, many, context):
+            if "FOR UPDATE" in str(sql).upper():
+                lock_query_started.set()
+            return execute(sql, params, many, context)
+
+        def send_request():
+            try:
+                client = APIClient()
+                client.force_authenticate(user)
+                with connection.execute_wrapper(observe_lock):
+                    response = client.patch(reverse("lost_reports:report-detail", args=[report.pk]),
+                                            {"description": "수정 시도"}, format="json")
+                results.put(response)
+            except Exception as exc:
+                results.put(exc)
+            finally:
+                connections.close_all()
+                finished.set()
+
+        worker = Thread(target=send_request, daemon=True)
+        with transaction.atomic():
+            locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+            locked_report.status = LostReportStatus.RESOLVED
+            locked_report.save(update_fields=["status"])
+            worker.start()
+            query_observed = lock_query_started.wait(timeout=10)
+            finished_before_commit = finished.wait(timeout=0.2) if query_observed else finished.is_set()
+
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(query_observed)
+        self.assertFalse(finished_before_commit)
+        response = results.get_nowait()
+        if isinstance(response, Exception):
+            raise response
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "INVALID_STATUS_TRANSITION")
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+        self.assertEqual(report.description, "기존 설명")
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_lrt05_rechecks_status_after_concurrent_resolution_and_is_idempotent(self):
+        user = User.objects.create_user(username="concurrent_resolver")
+        report = LostReport.objects.create(user=user, category=ItemCategory.UMBRELLA, description="기존 설명")
+        lock_query_started = Event()
+        finished = Event()
+        results = Queue()
+
+        def observe_lock(execute, sql, params, many, context):
+            if "FOR UPDATE" in str(sql).upper():
+                lock_query_started.set()
+            return execute(sql, params, many, context)
+
+        def send_request():
+            try:
+                client = APIClient()
+                client.force_authenticate(user)
+                with connection.execute_wrapper(observe_lock):
+                    response = client.post(reverse("lost_reports:report-resolve", args=[report.pk]))
+                results.put(response)
+            except Exception as exc:
+                results.put(exc)
+            finally:
+                connections.close_all()
+                finished.set()
+
+        worker = Thread(target=send_request, daemon=True)
+        with transaction.atomic():
+            locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+            resolve_report(locked_report)
+            first_updated_at = locked_report.updated_at
+            worker.start()
+            query_observed = lock_query_started.wait(timeout=10)
+            finished_before_commit = finished.wait(timeout=0.2) if query_observed else finished.is_set()
+
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(query_observed)
+        self.assertFalse(finished_before_commit)
+        response = results.get_nowait()
+        if isinstance(response, Exception):
+            raise response
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], LostReportStatus.RESOLVED)
+        report.refresh_from_db()
+        self.assertEqual(report.status, LostReportStatus.RESOLVED)
+        self.assertEqual(report.updated_at, first_updated_at)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_lrt06_rechecks_state_when_resolution_and_cancellation_compete(self):
+        user = User.objects.create_user(username="concurrent_closer")
+        for first_action, first_status, conflicting_url in (
+            (resolve_report, LostReportStatus.RESOLVED, "lost_reports:report-cancel"),
+            (cancel_report, LostReportStatus.CANCELED, "lost_reports:report-resolve"),
+        ):
+            with self.subTest(first_status=first_status):
+                report = LostReport.objects.create(
+                    user=user, category=ItemCategory.UMBRELLA, description="기존 설명",
+                )
+                lock_query_started = Event()
+                finished = Event()
+                results = Queue()
+
+                def observe_lock(execute, sql, params, many, context):
+                    if "FOR UPDATE" in str(sql).upper():
+                        lock_query_started.set()
+                    return execute(sql, params, many, context)
+
+                def send_request():
+                    try:
+                        client = APIClient()
+                        client.force_authenticate(user)
+                        with connection.execute_wrapper(observe_lock):
+                            response = client.post(reverse(conflicting_url, args=[report.pk]))
+                        results.put(response)
+                    except Exception as exc:
+                        results.put(exc)
+                    finally:
+                        connections.close_all()
+                        finished.set()
+
+                worker = Thread(target=send_request, daemon=True)
+                with transaction.atomic():
+                    locked_report = LostReport.objects.select_for_update().get(pk=report.pk)
+                    first_action(locked_report)
+                    first_updated_at = locked_report.updated_at
+                    worker.start()
+                    query_observed = lock_query_started.wait(timeout=10)
+                    finished_before_commit = finished.wait(timeout=0.2) if query_observed else finished.is_set()
+
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(query_observed)
+                self.assertFalse(finished_before_commit)
+                response = results.get_nowait()
+                if isinstance(response, Exception):
+                    raise response
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertEqual(response.data["code"], "INVALID_STATUS_TRANSITION")
+                report.refresh_from_db()
+                self.assertEqual(report.status, first_status)
+                self.assertEqual(report.updated_at, first_updated_at)

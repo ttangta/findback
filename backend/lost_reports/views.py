@@ -1,10 +1,13 @@
+from functools import partial
+
 from django.core.exceptions import SuspiciousFileOperation
+from django.db import transaction
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from PIL import Image
 from rest_framework import serializers, status
 from rest_framework.exceptions import NotAuthenticated, NotFound
-from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveAPIView
+from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveUpdateAPIView
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -19,6 +22,12 @@ from .serializers import (
     LostReportSerializer,
     LostReportWriteSerializer,
 )
+from .services import cancel_report, has_active_claim, resolve_report
+
+
+def validate_single_photo(request):
+    if set(request.FILES) - {"image"} or len(request.FILES.getlist("image")) > 1:
+        raise serializers.ValidationError({"image": ["사진 한 장만 업로드할 수 있습니다."]})
 
 
 class LostReportAPIView(GenericAPIView):
@@ -88,8 +97,7 @@ class LostReportListCreateView(LostReportAPIView, ListCreateAPIView):
         )
 
     def create(self, request, *args, **kwargs):
-        if set(request.FILES) - {"image"} or len(request.FILES.getlist("image")) > 1:
-            raise serializers.ValidationError({"image": ["사진 한 장만 업로드할 수 있습니다."]})
+        validate_single_photo(request)
 
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -98,15 +106,129 @@ class LostReportListCreateView(LostReportAPIView, ListCreateAPIView):
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
 
-class LostReportDetailView(LostReportAPIView, RetrieveAPIView):
-    """LRT-03 본인 분실 신고 상세 조회."""
+class LostReportDetailView(LostReportAPIView, RetrieveUpdateAPIView):
+    """LRT-03 본인 분실 신고 상세 조회 및 LRT-04 부분 수정."""
 
     serializer_class = LostReportSerializer
-    http_method_names = ["get", "head", "options"]
+    parser_classes = [JSONParser, MultiPartParser]
+    http_method_names = ["get", "patch", "head", "options"]
+
+    def get_serializer_class(self):
+        if self.request.method == "PATCH":
+            return LostReportWriteSerializer
+        return super().get_serializer_class()
 
     def get_queryset(self):
         # 타인의 신고와 존재하지 않는 신고는 동일하게 404를 반환한다.
         return LostReport.objects.filter(user=self.request.user)
+
+    def partial_update(self, request, *args, **kwargs):
+        new_image_name = None
+        storage = None
+
+        try:
+            with transaction.atomic():
+                # 반환 신청·상태 변경과 동시에 수정되는 일을 방지한다.
+                report = get_object_or_404(self.get_queryset().select_for_update(), pk=self.kwargs["pk"])
+                self.check_object_permissions(request, report)
+
+                if report.status != LostReportStatus.OPEN:
+                    return Response({
+                        "code": "INVALID_STATUS_TRANSITION",
+                        "message": "진행 중인 분실 신고만 수정할 수 있습니다.",
+                        "errors": {},
+                    }, status=status.HTTP_409_CONFLICT)
+
+                if has_active_claim(report):
+                    return Response({
+                        "code": "ACTIVE_CLAIM_EXISTS",
+                        "message": "반환 절차가 진행 중인 분실 신고는 수정할 수 없습니다.",
+                        "errors": {},
+                    }, status=status.HTTP_409_CONFLICT)
+
+                validate_single_photo(request)
+                serializer = self.get_serializer(report, data=request.data, partial=True)
+                serializer.is_valid(raise_exception=True)
+
+                upload = serializer.validated_data.get("image")
+                if upload is not None:
+                    old_image_name = report.image.name
+                    storage = report.image.storage
+                    report.image.save(upload.name, upload, save=False)
+                    new_image_name = report.image.name
+                    # 이미 저장한 파일 이름을 사용해 새 사진을 중복 저장하지 않는다.
+                    report = serializer.save(image=new_image_name)
+
+                    if old_image_name and old_image_name != new_image_name:
+                        # DB 반영에 성공한 뒤에만 기존 사진을 정리한다.
+                        transaction.on_commit(partial(storage.delete, old_image_name), robust=True)
+                elif serializer.validated_data:
+                    report = serializer.save()
+        except Exception:
+            if new_image_name is not None:
+                storage.delete(new_image_name)
+            raise
+
+        response_serializer = LostReportSerializer(report, context=self.get_serializer_context())
+        return Response(response_serializer.data, status=status.HTTP_200_OK)
+
+
+class LostReportCloseView(LostReportAPIView):
+    """본인 신고의 직접 종료 및 취소에 공통으로 적용되는 처리."""
+
+    serializer_class = LostReportSerializer
+    http_method_names = ["post", "options"]
+
+    def transition(self, report):
+        raise NotImplementedError
+
+    def post(self, request, pk):
+        with transaction.atomic():
+            # 본인 신고 행을 잠근 뒤 상태와 진행 중 반환 신청을 검증한다.
+            report = get_object_or_404(LostReport.objects.select_for_update(), pk=pk, user=request.user)
+            self.check_object_permissions(request, report)
+
+            # 이미 요청한 상태라면 수정 시각이나 신고 내용을 변경하지 않는다.
+            if report.status == self.target_status:
+                return Response(self.get_serializer(report).data, status=status.HTTP_200_OK)
+
+            if report.status != LostReportStatus.OPEN:
+                return Response({
+                    "code": "INVALID_STATUS_TRANSITION",
+                    "message": f"진행 중인 분실 신고만 {self.action}할 수 있습니다.",
+                    "errors": {},
+                }, status=status.HTTP_409_CONFLICT)
+
+            if has_active_claim(report):
+                return Response({
+                    "code": "ACTIVE_CLAIM_EXISTS",
+                    "message": f"반환 절차가 진행 중인 분실 신고는 {self.action}할 수 없습니다.",
+                    "errors": {},
+                }, status=status.HTTP_409_CONFLICT)
+
+            report = self.transition(report)
+
+        return Response(self.get_serializer(report).data, status=status.HTTP_200_OK)
+
+
+class LostReportResolveView(LostReportCloseView):
+    """LRT-05 분실물 자체 발견에 따른 신고 종료."""
+
+    target_status = LostReportStatus.RESOLVED
+    action = "종료"
+
+    def transition(self, report):
+        return resolve_report(report)
+
+
+class LostReportCancelView(LostReportCloseView):
+    """LRT-06 분실 신고 취소."""
+
+    target_status = LostReportStatus.CANCELED
+    action = "취소"
+
+    def transition(self, report):
+        return cancel_report(report)
 
 
 class LostReportImageView(LostReportAPIView):
