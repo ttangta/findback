@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 import os
+from datetime import timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -155,6 +156,53 @@ CORS_ALLOWED_ORIGINS = [
 # FindBack에서 사용할 사용자 모델 지정
 AUTH_USER_MODEL = 'accounts.User'
 
+# DRF 공통 인증 클래스 설정
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'accounts.authentication.SessionJWTAuthentication',
+    ),
+}
+
+# SimpleJWT 인증 정책
+SIMPLE_JWT = {
+    # Access Token 유효기간 : 15분
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=15),
+
+    # Refresh Token 유효기간 : 7일
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+
+    # Access Token 재발급 시 새로운 Refresh Token을 발급하지 않음
+    'ROTATE_REFRESH_TOKENS': False,
+
+    # Refresh Token Rotation 과정에서 기존 Refresh Token을 자동으로 Blacklist에 등록하지 않음
+    'BLACKLIST_AFTER_ROTATION': False,
+
+    # JWT 서명 알고리즘
+    'ALGORITHM': 'HS256',
+
+    # JWT 서명 및 검증에 사용할 비밀키
+    'SIGNING_KEY': SECRET_KEY,
+
+    # Authorization 헤더에서 사용할 인증 방식
+    'AUTH_HEADER_TYPES': ('Bearer',),
+
+    # JWT에 포함할 사용자 식별 필드
+    'USER_ID_FIELD': 'id',
+
+    # JWT Payload에 저장할 사용자 식별 Claim의 이름
+    'USER_ID_CLAIM': 'user_id',
+
+    # JWT Payload에 저장할 토큰 식별 Claim의 이름
+    'JTI_CLAIM': 'jti',
+
+    # JWT Payload에 저장할 토큰 유형 식별 Claim의 이름
+    'TOKEN_TYPE_CLAIM': 'token_type',
+
+    # API 인증에 사용할 토큰 클래스
+    'AUTH_TOKEN_CLASSES': (
+        'rest_framework_simplejwt.tokens.AccessToken',
+    ),
+}
 # GMS 습득물 이미지 분석 설정. 비밀 키는 서버 환경변수에서만 읽는다.
 GMS_API_KEY = os.getenv("GMS_API_KEY", "")
 GMS_BASE_URL = os.getenv("GMS_BASE_URL", "https://gms.ssafy.io/gmsapi/api.openai.com/v1")

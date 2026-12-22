@@ -11,7 +11,6 @@ from rest_framework.response import Response
 
 from common.image_fields import ItemImageField
 
-from .authentication import SessionJWTAuthentication
 from .choices import LostReportStatus
 from .models import LostReport
 from .permissions import IsRegularUser
@@ -23,7 +22,6 @@ from .serializers import (
 
 
 class LostReportAPIView(GenericAPIView):
-    authentication_classes = [SessionJWTAuthentication]
     permission_classes = [IsRegularUser]
 
     def handle_exception(self, exc):

@@ -4,11 +4,10 @@ from django.utils import timezone
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken
 
-from accounts.models import AuthSession
-
+from .models import AuthSession
 
 class SessionJWTAuthentication(JWTAuthentication):
-    """공통 인증 통합 전 분실 신고 API의 Access Token과 SID를 검증한다."""
+    """Access Token과 AuthSession의 유효성을 검증하는 공통 인증 크랠스."""
 
     def get_user(self, validated_token):
         try:
