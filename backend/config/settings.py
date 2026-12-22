@@ -156,6 +156,13 @@ CORS_ALLOWED_ORIGINS = [
 # FindBack에서 사용할 사용자 모델 지정
 AUTH_USER_MODEL = 'accounts.User'
 
+# DRF 공통 인증 클래스 설정
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'accounts.authentication.SessionJWTAuthentication',
+    ),
+}
+
 # SimpleJWT 인증 정책
 SIMPLE_JWT = {
     # Access Token 유효기간 : 15분

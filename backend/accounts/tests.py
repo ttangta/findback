@@ -12,9 +12,13 @@ from .models import User, UserRole, AuthSession
 from django.urls import reverse
 
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APIRequestFactory
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.utils import datetime_from_epoch
+from rest_framework.settings import api_settings as drf_settings
+from rest_framework_simplejwt.exceptions import InvalidToken
+
+from .authentication import SessionJWTAuthentication
 
 # Create your tests here.
 
@@ -531,3 +535,70 @@ class LoginAPITest(APITestCase):
             AuthSession.objects.filter(user=self.user).count(),
             2,
         )
+
+# 공통 JWT 인증 클래스 테스트
+class SessionJWTAuthenticationTest(TestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='auth_test',
+        )
+
+        self.session = AuthSession.objects.create(
+            user=self.user,
+            refresh_jti='auth-test-jti',
+            expires_at=timezone.now() + timedelta(days=7),
+        )
+
+        self.token = AccessToken.for_user(self.user)
+        self.token['sid'] = str(self.session.sid)
+
+        self.factory = APIRequestFactory()
+        self.authentication = SessionJWTAuthentication()
+
+    # 인증 요청을 생성하고 인증 클래스 실행
+    def authenticate(self):
+        request = self.factory.get(
+            '/',
+            HTTP_AUTHORIZATION=f'Bearer {self.token}',
+        )
+
+        return self.authentication.authenticate(request)
+
+
+    # 1. 전역 인증 클래스 등록 확인
+    def test_default_authentication_class(self):
+        self.assertEqual(
+            tuple(drf_settings.DEFAULT_AUTHENTICATION_CLASSES),
+            (SessionJWTAuthentication,),
+        )
+
+    # 2. 정사 인증 세션
+    def test_valid_session(self):
+        user, token = self.authenticate()
+
+        self.assertEqual(user, self.user)
+        self.assertEqual(token['sid'], str(self.session.sid))
+
+    # 3. 폐기된 인증 세션
+    def test_revoke_session(self):
+        self.session.revoked_at = timezone.now()
+        self.session.save()
+
+        with self.assertRaises(InvalidToken):
+            self.authenticate()
+
+    # 4. 만료된 인증 세션
+    def test_expired_session(self):
+        self.session.expires_at = timezone.now() - timedelta(seconds=1)
+        self.session.save()
+
+        with self.assertRaises(InvalidToken):
+            self.authenticate()
+
+    # 5. 존재하지 않는 인증 세션
+    def test_nonexistend_session(self):
+        self.token['sid'] = str(uuid.uuid4())
+
+        with self.assertRaises(InvalidToken):
+            self.authenticate()
