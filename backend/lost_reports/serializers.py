@@ -6,6 +6,7 @@ from rest_framework.reverse import reverse
 
 from common.choices import ItemCategory, ItemColor
 from common.image_fields import ItemImageField
+from items.serializers import PublicFoundItemListSerializer
 
 from .choices import LostReportStatus
 from .models import LostReport
@@ -18,6 +19,28 @@ class LostReportListQuerySerializer(serializers.Serializer):
     page = serializers.IntegerField(min_value=1, required=False)
     status = serializers.ChoiceField(choices=LostReportStatus.choices, required=False)
     category = serializers.ChoiceField(choices=ItemCategory.choices, required=False)
+
+
+class LostReportMatchQuerySerializer(serializers.Serializer):
+    """추천 목록의 페이지 번호를 검증한다."""
+
+    page = serializers.IntegerField(min_value=1, required=False)
+
+
+class LostReportMatchSerializer(PublicFoundItemListSerializer):
+    """공개 습득물 정보에 추천 점수와 사유를 포함한다."""
+
+    found_item_id = serializers.IntegerField(source="pk", read_only=True)
+    lost_report_id = serializers.IntegerField(read_only=True)
+    match_score = serializers.FloatField(read_only=True)
+    match_reasons = serializers.ListField(child=serializers.CharField(), read_only=True)
+    found_at = serializers.DateTimeField(default_timezone=timezone.utc, read_only=True)
+
+    class Meta(PublicFoundItemListSerializer.Meta):
+        fields = tuple(field for field in PublicFoundItemListSerializer.Meta.fields if field != "id") + (
+            "found_item_id", "lost_report_id", "match_score", "match_reasons",
+        )
+        read_only_fields = fields
 
 
 class LostReportSerializer(serializers.ModelSerializer):

@@ -4,6 +4,7 @@ from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -11,7 +12,7 @@ from uuid import uuid4
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, connections, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import override_settings, skipUnlessDBFeature
+from django.test import SimpleTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
@@ -22,8 +23,11 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from accounts.models import AuthSession, User, UserRole
 from common.choices import ItemCategory, ItemColor
 from custody.models import CustodySite
+from items.choices import FoundItemStatus
+from items.models import FoundItem
 
 from .choices import LostReportStatus
+from .matching import calculate_match, color_score, rank_matches, text_match, time_match
 from .models import LostReport
 from .serializers import LostReportWriteSerializer
 from .services import InvalidReportStatusTransition, cancel_report, resolve_report
@@ -33,6 +37,95 @@ def image_bytes(image_format="PNG"):
     buffer = BytesIO()
     Image.new("RGB", (12, 12), "blue").save(buffer, format=image_format)
     return buffer.getvalue()
+
+
+class MatchingScoreTest(SimpleTestCase):
+    def report_and_item(self):
+        lost_at = timezone.now()
+        report = SimpleNamespace(
+            color=ItemColor.UNKNOWN, custom_color="", shape="", description="",
+            lost_location="", lost_at=None, image="private/photo.png",
+        )
+        item = SimpleNamespace(
+            color=ItemColor.UNKNOWN, custom_color="", shape="", public_features="",
+            found_location="", found_at=lost_at, image="public/photo.png",
+            private_features="비공개 번호",
+        )
+        return report, item
+
+    def test_mch01_full_score_uses_only_defined_components(self):
+        report, item = self.report_and_item()
+        report.color = item.color = ItemColor.BLACK
+        report.shape = "3단 접이식"
+        item.shape = "3단접이식"
+        report.description = "Blue HANDLE"
+        item.public_features = "blue handle"
+        report.lost_location = "학생 회관 1층"
+        item.found_location = "학생회관1층"
+        report.lost_at = item.found_at - timedelta(hours=24)
+        score, reasons = calculate_match(report, item)
+        self.assertEqual(score, 100)
+        self.assertEqual(reasons, [
+            "색상 일치", "형태 일치", "특징 일치", "습득 장소 일치", "분실 후 24시간 이내 습득",
+        ])
+
+    def test_mch01_color_requires_valid_matching_enum_and_normalized_other_color(self):
+        report, item = self.report_and_item()
+        for left, right, left_custom, right_custom, expected in (
+            (ItemColor.BLUE, ItemColor.BLUE, "", "", 30),
+            (ItemColor.BLUE, ItemColor.BLACK, "", "", 0),
+            (ItemColor.UNKNOWN, ItemColor.UNKNOWN, "", "", 0),
+            ("", "", "", "", 0),
+            ("INVALID", "INVALID", "", "", 0),
+            (ItemColor.OTHER, ItemColor.OTHER, "  Sky Blue ", "skyblue", 30),
+            (ItemColor.OTHER, ItemColor.OTHER, "민트", "분홍", 0),
+            (ItemColor.OTHER, ItemColor.OTHER, " ", "", 0),
+            (ItemColor.OTHER, ItemColor.BLUE, "blue", "", 0),
+        ):
+            with self.subTest(left=left, right=right, custom=left_custom):
+                report.color, item.color = left, right
+                report.custom_color, item.custom_color = left_custom, right_custom
+                self.assertEqual(color_score(report, item), expected)
+
+    def test_mch01_text_similarity_normalizes_and_uses_field_weights(self):
+        for weight, label in ((15, "형태"), (25, "특징"), (20, "습득 장소")):
+            with self.subTest(label=label):
+                points, reason = text_match(" A B c ", "aBd", weight, label)
+                self.assertAlmostEqual(points, weight * 2 / 3)
+                self.assertEqual(reason, f"{label} 유사")
+                self.assertEqual(text_match("a b c", "ABC", weight, label), (weight, f"{label} 일치"))
+                self.assertEqual(text_match("", "abc", weight, label), (0, ""))
+                self.assertEqual(text_match(" ", "\t", weight, label), (0, ""))
+
+        report, item = self.report_and_item()
+        report.description = "ABC"
+        item.public_features = "ABD"
+        self.assertEqual(calculate_match(report, item), (16.67, ["특징 유사"]))
+
+    def test_mch01_time_scores_at_inclusive_boundaries(self):
+        lost_at = timezone.now()
+        for delta, expected in (
+            (timedelta(microseconds=-1), 0),
+            (timedelta(0), 10),
+            (timedelta(hours=24), 10),
+            (timedelta(hours=24, microseconds=1), 7),
+            (timedelta(days=3), 7),
+            (timedelta(days=3, microseconds=1), 4),
+            (timedelta(days=7), 4),
+            (timedelta(days=7, microseconds=1), 0),
+        ):
+            with self.subTest(delta=delta):
+                score, reason = time_match(lost_at, lost_at + delta)
+                self.assertEqual(score, expected)
+                self.assertEqual(bool(reason), expected > 0)
+        self.assertEqual(time_match(None, lost_at), (0, ""))
+        self.assertEqual(time_match(lost_at, None), (0, ""))
+
+    def test_mch01_missing_information_photos_and_private_features_do_not_score(self):
+        report, item = self.report_and_item()
+        self.assertEqual(calculate_match(report, item), (0, []))
+        report.description = item.private_features
+        self.assertEqual(calculate_match(report, item), (0, []))
 
 
 class LostReportAPITest(APITestCase):
@@ -86,10 +179,23 @@ class LostReportAPITest(APITestCase):
     def cancel_url(self, report_id):
         return reverse("lost_reports:report-cancel", args=[report_id])
 
+    def matches_url(self, report_id):
+        return reverse("lost_reports:report-matches", args=[report_id])
+
     def create_report(self, **overrides):
         values = {"user": self.user, **self.payload}
         values.update(overrides)
         return LostReport.objects.create(**values)
+
+    def create_found_item(self, **overrides):
+        values = {
+            "registered_by": self.operator, "custody_site": self.site,
+            "category": ItemCategory.UMBRELLA, "private_features": "비공개 확인 번호",
+            "found_location": "학생회관", "found_at": timezone.now(),
+            "storage_location": "A-03",
+        }
+        values.update(overrides)
+        return FoundItem.objects.create(**values)
 
     def photo(self, image_format="PNG", filename="private-name.png"):
         return SimpleUploadedFile(filename, image_bytes(image_format), content_type="image/png")
@@ -909,6 +1015,209 @@ class LostReportAPITest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "image/png")
         self.assertEqual(b"".join(response.streaming_content), b"")
+
+    def test_mch01_includes_stored_same_category_inactive_custody_and_zero_scores(self):
+        report, _ = self.create_with_photo()
+        inactive_site = CustodySite.objects.create(name="비활성 보관처", address="도서관", is_active=False)
+        inactive_operator = User.objects.create_user(
+            username="inactive_site_operator", role=UserRole.OPERATOR, custody_site=inactive_site,
+        )
+        active = self.create_found_item()
+        inactive = self.create_found_item(custody_site=inactive_site, registered_by=inactive_operator)
+        self.create_found_item(category=ItemCategory.TUMBLER)
+        self.create_found_item(status=FoundItemStatus.WAITING_PICKUP)
+        self.create_found_item(status=FoundItemStatus.RETURNED)
+
+        response = self.client.get(self.matches_url(report.pk))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(set(response.data), {"count", "next", "previous", "results"})
+        self.assertEqual(response.data["count"], 2)
+        self.assertIsNone(response.data["next"])
+        self.assertIsNone(response.data["previous"])
+        rows = {row["found_item_id"]: row for row in response.data["results"]}
+        self.assertEqual(set(rows), {active.pk, inactive.pk})
+        self.assertTrue(rows[active.pk]["custody_site"]["is_active"])
+        self.assertFalse(rows[inactive.pk]["custody_site"]["is_active"])
+        for row in rows.values():
+            self.assertEqual(row["lost_report_id"], report.pk)
+            self.assertEqual(row["status"], FoundItemStatus.STORED)
+            self.assertEqual(row["match_score"], 0)
+            self.assertEqual(row["match_reasons"], [])
+
+    def test_mch01_sorts_by_score_time_id_and_paginates_three_items(self):
+        lost_at = timezone.now() - timedelta(days=15)
+        report = self.create_report(
+            color=ItemColor.BLACK, shape="abc", description="abc",
+            lost_location="abc", lost_at=lost_at,
+        )
+        full = self.create_found_item(
+            color=ItemColor.BLACK, shape="ABC", public_features="ABC", found_location="ABC",
+            found_at=lost_at + timedelta(hours=1),
+        )
+        older = self.create_found_item(color=ItemColor.BLACK, found_location="ZZZ", found_at=lost_at + timedelta(days=8))
+        tied_older_id = self.create_found_item(color=ItemColor.BLACK, found_location="ZZZ", found_at=lost_at + timedelta(days=9))
+        tied_newer_id = self.create_found_item(color=ItemColor.BLACK, found_location="ZZZ", found_at=lost_at + timedelta(days=9))
+        zero_older = self.create_found_item(found_location="ZZZ", found_at=lost_at + timedelta(days=10))
+        zero_newer = self.create_found_item(found_location="ZZZ", found_at=lost_at + timedelta(days=11))
+        zero_latest = self.create_found_item(found_location="ZZZ", found_at=lost_at + timedelta(days=12))
+        expected = [full.pk, tied_newer_id.pk, tied_older_id.pk, older.pk, zero_latest.pk, zero_newer.pk, zero_older.pk]
+
+        url = self.matches_url(report.pk)
+        pages = [self.client.get(url, {"page": page}) for page in (1, 2, 3)]
+        rows = []
+        for index, response in enumerate(pages):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data["count"], 7)
+            self.assertEqual([row["found_item_id"] for row in response.data["results"]],
+                             expected[index * 3:(index + 1) * 3])
+            self.assertEqual(response.data["next"] is None, index == 2)
+            self.assertEqual(response.data["previous"] is None, index == 0)
+            rows.extend(response.data["results"])
+        self.assertEqual([row["match_score"] for row in rows], [100, 30, 30, 30, 0, 0, 0])
+        self.assertEqual(rows[0]["match_reasons"], [
+            "색상 일치", "형태 일치", "특징 일치", "습득 장소 일치", "분실 후 24시간 이내 습득",
+        ])
+        self.assert_error(self.client.get(url, {"page": 4}), 400, "VALIDATION_ERROR")
+
+    def test_mch01_empty_candidates_and_invalid_page_parameters(self):
+        report = self.create_report()
+        self.create_found_item(category=ItemCategory.POUCH)
+        url = self.matches_url(report.pk)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, {"count": 0, "next": None, "previous": None, "results": []})
+
+        for page in (0, -1, "invalid", 2):
+            with self.subTest(page=page):
+                response = self.client.get(url, {"page": page})
+                self.assert_error(response, 400, "VALIDATION_ERROR")
+                self.assertIsInstance(response.data["errors"]["page"], list)
+
+    def test_mch01_returns_only_public_item_fields_and_does_not_persist_recommendations(self):
+        report = self.create_report(description="소유자 확인용 비공개 번호")
+        item = self.create_found_item(
+            image=self.photo(), private_features=report.description,
+            public_features="ZZZ", found_location="다른 장소",
+        )
+        item_updated_at = item.updated_at
+        report_updated_at = report.updated_at
+        response = self.client.get(self.matches_url(report.pk))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["count"], 1)
+        row = response.data["results"][0]
+        self.assertEqual(set(row), {
+            "category", "image", "color", "custom_color", "shape", "public_features",
+            "found_location", "found_at", "status", "custody_site", "found_item_id",
+            "lost_report_id", "match_score", "match_reasons",
+        })
+        self.assertEqual(row["found_item_id"], item.pk)
+        self.assertEqual(row["lost_report_id"], report.pk)
+        self.assertEqual(set(row["custody_site"]), {"id", "name", "is_active"})
+        self.assertEqual(urlsplit(row["image"]).path, item.image.url)
+        self.assertTrue(row["found_at"].endswith("Z"))
+        self.assertEqual(row["match_score"], 0)
+        self.assertEqual(row["match_reasons"], [])
+        self.assertNotIn(report.description, str(row))
+
+        item.refresh_from_db()
+        report.refresh_from_db()
+        self.assertEqual(item.updated_at, item_updated_at)
+        self.assertEqual(report.updated_at, report_updated_at)
+        self.assertEqual(item.status, FoundItemStatus.STORED)
+        self.assertEqual(report.status, LostReportStatus.OPEN)
+
+    def test_mch01_ranking_fetches_only_public_fields_and_custody_site_in_one_query(self):
+        report = self.create_report()
+        for _ in range(4):
+            self.create_found_item()
+        self.create_found_item(category=ItemCategory.TUMBLER)
+        with self.assertNumQueries(1):
+            candidates = rank_matches(report)
+            self.assertEqual(len(candidates), 4)
+            for item in candidates:
+                self.assertIn("private_features", item.get_deferred_fields())
+                self.assertIn("storage_location", item.get_deferred_fields())
+                self.assertEqual(item.custody_site.name, self.site.name)
+                self.assertTrue(item.custody_site.is_active)
+
+    def test_mch01_requires_report_owner_and_authentication(self):
+        report = self.create_report()
+        url = self.matches_url(report.pk)
+        self.authenticate()
+        self.assert_error(self.client.get(url), 401, "AUTHENTICATION_REQUIRED")
+        for user in (self.operator, self.admin, self.other_user):
+            with self.subTest(user=user.username):
+                _, access, _ = self.issue_tokens(user)
+                self.authenticate(access)
+                code = 404 if user == self.other_user else 403
+                error = "RESOURCE_NOT_FOUND" if code == 404 else "PERMISSION_DENIED"
+                self.assert_error(self.client.get(url), code, error)
+        self.authenticate(self.access)
+        self.assert_error(self.client.get(self.matches_url(report.pk + 999)), 404, "RESOURCE_NOT_FOUND")
+        self.session.revoked_at = timezone.now()
+        self.session.save(update_fields=["revoked_at"])
+        self.assert_error(self.client.get(url), 401, "INVALID_TOKEN")
+
+    def test_mch01_rejects_closed_reports_but_allows_open_report_with_active_claim(self):
+        self.create_found_item()
+        for closed_status in (LostReportStatus.RESOLVED, LostReportStatus.CANCELED):
+            with self.subTest(status=closed_status):
+                report = self.create_report(status=closed_status)
+                response = self.client.get(self.matches_url(report.pk))
+                self.assert_error(response, 409, "INVALID_STATUS_TRANSITION")
+        open_report = self.create_report()
+        # 진행 중 Claim이 있어도 OPEN 신고의 추천 조회는 허용된다.
+        with patch.object(LostReport, "claims", create=True) as claims:
+            claims.filter.return_value.exists.return_value = True
+            response = self.client.get(self.matches_url(open_report.pk))
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data["count"], 1)
+            claims.filter.assert_not_called()
+
+    def test_mch01_supports_read_methods_only(self):
+        report = self.create_report()
+        url = self.matches_url(report.pk)
+        self.assertEqual(self.client.head(url).status_code, 200)
+        for method in ("post", "put", "patch", "delete"):
+            with self.subTest(method=method):
+                self.assert_error(getattr(self.client, method)(url), 405, "METHOD_NOT_ALLOWED")
+
+    def test_mch01_html_renders_same_ranked_page_as_json_once(self):
+        report = self.create_report(color=ItemColor.BLACK)
+        self.create_found_item(color=ItemColor.BLACK)
+        for _ in range(3):
+            self.create_found_item(color=ItemColor.BLUE)
+        url = self.matches_url(report.pk)
+
+        for page in (1, 2):
+            with self.subTest(page=page):
+                json_response = self.client.get(url, {"page": page}, HTTP_ACCEPT="application/json")
+                with patch("lost_reports.views.rank_matches", wraps=rank_matches) as rank:
+                    html_response = self.client.get(url, {"page": page}, HTTP_ACCEPT="text/html")
+                    rank.assert_called_once()
+                self.assertEqual(html_response.status_code, 200)
+                self.assertTrue(html_response["Content-Type"].startswith("text/html"))
+                self.assertContains(html_response, "match_score")
+                self.assertEqual(html_response.data, json_response.data)
+
+    def test_mch01_html_handles_empty_candidates_and_protected_reports(self):
+        report = self.create_report()
+        url = self.matches_url(report.pk)
+        response = self.client.get(url, HTTP_ACCEPT="text/html")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"count": 0, "next": None, "previous": None, "results": []})
+        self.assertTrue(response["Content-Type"].startswith("text/html"))
+
+        closed_report = self.create_report(status=LostReportStatus.RESOLVED)
+        with patch("lost_reports.views.rank_matches", wraps=rank_matches) as rank:
+            response = self.client.get(self.matches_url(closed_report.pk), HTTP_ACCEPT="text/html")
+            self.assert_error(response, 409, "INVALID_STATUS_TRANSITION")
+            _, access, _ = self.issue_tokens(self.other_user)
+            self.authenticate(access)
+            self.assert_error(self.client.get(url, HTTP_ACCEPT="text/html"), 404, "RESOURCE_NOT_FOUND")
+            self.authenticate()
+            self.assert_error(self.client.get(url, HTTP_ACCEPT="text/html"), 401, "AUTHENTICATION_REQUIRED")
+            rank.assert_not_called()
 
     def test_lrt02_database_failure_removes_uploaded_photo(self):
         serializer = LostReportWriteSerializer(data={**self.payload, "image": self.photo()})
