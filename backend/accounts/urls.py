@@ -5,6 +5,7 @@ from .views import (
     LoginView,
     SessionTokenRefreshView,
     LogoutView,
+    MeView,
 )
 
 app_name = 'accounts'
@@ -19,4 +20,5 @@ urlpatterns = [
         name='token_refresh',
     ),
     path('auth/logout/', LogoutView.as_view(), name='logout'),
+    path('auth/me/', MeView.as_view(), name='me'),
 ]
