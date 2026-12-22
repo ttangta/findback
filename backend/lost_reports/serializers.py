@@ -9,6 +9,7 @@ from common.image_fields import ItemImageField
 
 from .choices import LostReportStatus
 from .models import LostReport
+from .services import has_active_claim
 
 
 class LostReportListQuerySerializer(serializers.Serializer):
@@ -47,9 +48,7 @@ class LostReportSerializer(serializers.ModelSerializer):
         )
 
     def get_has_active_claim(self, report):
-        # Claim이 통합되면 진행 중인 반환 신청의 존재 여부를 계산한다.
-        claims = getattr(report, "claims", None)
-        return claims is not None and claims.filter(status__in=["PENDING", "APPROVED"]).exists()
+        return has_active_claim(report)
 
 
 class LostReportWriteSerializer(serializers.ModelSerializer):
@@ -69,23 +68,36 @@ class LostReportWriteSerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs):
-        color = attrs.get("color") or ItemColor.UNKNOWN
-        custom_color = attrs.get("custom_color", "").strip()
-        if color == ItemColor.OTHER and not custom_color:
+        instance = self.instance
+
+        # 수정에서는 생략된 입력을 기존 신고의 값과 합쳐 검증한다.
+        def merged_value(field, default=None):
+            return attrs.get(field, getattr(instance, field, default))
+
+        if instance is not None and "image" in attrs and attrs["image"] is None:
             raise serializers.ValidationError({
-                "custom_color": "기타를 선택하면 색상명을 입력해야 합니다.",
+                "image": ["사진을 교체하려면 새 사진을 첨부해주세요."],
             })
 
-        # 유효한 값만 저장하고 최소 식별 정보 검사에 사용한다.
-        attrs["color"] = color
-        attrs["custom_color"] = custom_color if color == ItemColor.OTHER else ""
+        color = merged_value("color", ItemColor.UNKNOWN) or ItemColor.UNKNOWN
+        custom_color = merged_value("custom_color", "").strip()
+        if color == ItemColor.OTHER and not custom_color:
+            raise serializers.ValidationError({
+                "custom_color": ["기타를 선택하면 색상명을 입력해야 합니다."],
+            })
+
+        # 색상을 새로 지정하거나 수정하는 경우에만 색상 관련 값을 정리한다.
+        if instance is None or "color" in attrs or "custom_color" in attrs:
+            attrs["color"] = color
+            attrs["custom_color"] = custom_color if color == ItemColor.OTHER else ""
+
         if not any((
-            attrs.get("image"),
+            merged_value("image"),
             color != ItemColor.UNKNOWN,
-            attrs.get("shape", "").strip(),
-            attrs.get("description", "").strip(),
-            attrs.get("lost_location", "").strip(),
-            attrs.get("lost_at"),
+            merged_value("shape", "").strip(),
+            merged_value("description", "").strip(),
+            merged_value("lost_location", "").strip(),
+            merged_value("lost_at"),
         )):
             raise serializers.ValidationError(
                 "카테고리 외 사진, 색상, 형태, 설명, 장소, 시간 중 하나 이상을 입력해주세요."
