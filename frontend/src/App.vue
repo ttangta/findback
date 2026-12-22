@@ -5,6 +5,10 @@
         FindBack
       </RouterLink>
 
+      <RouterLink :to="{ name: 'custody-site-list'}">
+        보관소
+      </RouterLink>
+
       <template v-if="isLoggingOut">
         <span>로그아웃 중...</span>
       </template>
@@ -35,11 +39,11 @@
     </p>
   </header>
 
-  <RouterView />
+  <RouterView :key="`${$route.path}:${custodyViewVersion}`" />
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { RouterLink, RouterView, useRouter } from 'vue-router'
 import { useAccountsStore } from './stores/accounts'
 
@@ -48,6 +52,35 @@ const accounts = useAccountsStore()
 
 const isLoggingOut = ref(false)
 const errorMessage = ref('')
+
+// Custody 화면 초기화 버전
+const custodyViewVersion = ref(0)
+
+// 인증 세션 변경 시 화면 상태 초기화
+watch(
+  () => accounts.refreshToken,
+  () => {
+    const currentRoute = router.currentRoute.value
+
+    if (!currentRoute.meta.custody) return
+
+    custodyViewVersion.value += 1
+
+    // 인증이 해제된 경우 로그인 화면으로 이동
+    if (!accounts.isAuthenticated){
+      if (!isLoggingOut.value){
+        router.replace({ name: 'login' })
+      }
+
+      return
+    }
+
+    // 인증된 사용자가 변경된 경우 관리자 권한 재검증
+    if (currentRoute.meta.requiresSystemAdmin){
+      router.replace({ name: 'custody-site-list' })
+    }
+  }
+)
 
 const handleLogout = async () => {
   if (isLoggingOut.value) return
