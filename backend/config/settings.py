@@ -193,3 +193,9 @@ SIMPLE_JWT = {
         'rest_framework_simplejwt.tokens.AccessToken',
     ),
 }
+# GMS 습득물 이미지 분석 설정. 비밀 키는 서버 환경변수에서만 읽는다.
+GMS_API_KEY = os.getenv("GMS_API_KEY", "")
+GMS_BASE_URL = os.getenv("GMS_BASE_URL", "https://gms.ssafy.io/gmsapi/api.openai.com/v1")
+GMS_IMAGE_MODEL = os.getenv("GMS_IMAGE_MODEL", "gpt-5.4-mini")
+GMS_IMAGE_TIMEOUT_SECONDS = float(os.getenv("GMS_IMAGE_TIMEOUT_SECONDS", "30"))
+GMS_IMAGE_RATE = os.getenv("GMS_IMAGE_RATE", "5/min")

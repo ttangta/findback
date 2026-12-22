@@ -12,22 +12,28 @@ from PIL import Image
 from rest_framework import serializers, status
 from rest_framework.exceptions import NotFound
 from rest_framework.generics import (
+    GenericAPIView,
     ListAPIView,
     ListCreateAPIView,
     RetrieveAPIView,
     RetrieveUpdateAPIView,
 )
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from common.choices import ItemCategory, ItemColor
 from custody.models import CustodySite
 
 from .choices import FoundItemStatus
+from .image_analysis import ImageAnalysisUnavailable, analyze_found_item_image
 from .image_fields import FoundItemImageField
 from .models import FoundItem
 from .serializers import (
+    FoundItemImageAnalysisRequestSerializer,
+    FoundItemImageAnalysisResultSerializer,
     FoundItemWriteSerializer,
     OperatorFoundItemSerializer,
     PublicFoundItemDetailSerializer,
@@ -62,6 +68,66 @@ def serve_found_item_photo(request, photo_path):
         SuspiciousFileOperation, OSError, SyntaxError, ValueError, RuntimeError, Image.DecompressionBombError,
     ) as exc:
         raise Http404 from exc
+
+
+class FoundItemImageAnalysisThrottle(UserRateThrottle):
+    # 다른 API와 별도로 로그인한 운영자마다 AI 분석 호출 횟수를 제한한다.
+    scope = "found_item_image_analysis"
+
+    def get_rate(self):
+        return settings.GMS_IMAGE_RATE
+
+
+class FoundItemImageAnalysisView(GenericAPIView):
+    """MCH-02 운영자가 사진을 분석해 습득물 등록 폼의 입력값을 제안받는다."""
+
+    permission_classes = [IsCustodyOperator]
+    parser_classes = [MultiPartParser]
+    throttle_classes = [FoundItemImageAnalysisThrottle]
+    serializer_class = FoundItemImageAnalysisRequestSerializer
+    http_method_names = ["post", "options"]
+
+    def post(self, request, *args, **kwargs):
+        # multipart 요청에서 동일한 필드로 여러 파일을 보내는 경우도 거절한다.
+        if set(request.FILES) - {"image"} or len(request.FILES.getlist("image")) > 1:
+            raise serializers.ValidationError({"image": ["사진 한 장만 업로드할 수 있습니다."]})
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # AI 결과는 등록 폼 제안용으로만 검증하며 물품이나 사진을 저장하지 않는다.
+        result = analyze_found_item_image(serializer.validated_data["image"])
+        result_serializer = FoundItemImageAnalysisResultSerializer(data=result)
+        if not result_serializer.is_valid():
+            raise ImageAnalysisUnavailable()
+        return Response(result_serializer.data, status=status.HTTP_200_OK)
+
+    def handle_exception(self, exc):
+        response = super().handle_exception(exc)
+        # 공통 예외 처리기 연동 전에도 MCH-02 개별 오류를 명세의 응답 형식으로 반환한다.
+        if isinstance(response.data, dict) and {"code", "message", "errors"} <= response.data.keys():
+            return response
+        contracts = {
+            status.HTTP_400_BAD_REQUEST: ("VALIDATION_ERROR", "입력값을 확인해주세요."),
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE: (
+                "FILE_TOO_LARGE", "사진은 최대 5MB까지 업로드할 수 있습니다.",
+            ),
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE: (
+                "UNSUPPORTED_MEDIA_TYPE", "JPEG, PNG, WebP 사진을 multipart/form-data 형식으로 업로드해 주세요.",
+            ),
+            status.HTTP_429_TOO_MANY_REQUESTS: (
+                "RATE_LIMIT_EXCEEDED", "AI 이미지 분석 호출 제한을 초과했습니다. 잠시 후 다시 시도해 주세요.",
+            ),
+            status.HTTP_503_SERVICE_UNAVAILABLE: (
+                "AI_SERVICE_UNAVAILABLE", "AI 이미지 분석 서비스를 사용할 수 없습니다. 직접 입력해 주세요.",
+            ),
+        }
+        if response.status_code in contracts:
+            code, message = contracts[response.status_code]
+            errors = {}
+            if isinstance(exc, serializers.ValidationError) and isinstance(response.data, dict):
+                errors = response.data
+            response.data = {"code": code, "message": message, "errors": errors}
+        return response
 
 
 class FoundItemListQuerySerializer(serializers.Serializer):

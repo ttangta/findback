@@ -11,7 +11,7 @@ Serializer는 FoundItem을 공개 목록 API에 보낼 데이터 형태로 바�
 
 from rest_framework import serializers
 from .models import FoundItem
-from common.choices import ItemColor
+from common.choices import ItemCategory, ItemColor
 from .image_fields import FoundItemImageField
 
 # 공개 목록에 넣을 보관처의 기본 정보 작성
@@ -134,4 +134,28 @@ class FoundItemWriteSerializer(serializers.ModelSerializer):
         # 기타 색상에서 기본 색상으로 바뀌면 이전에 등록된 기타 색상명을 지운다.
         attrs["color"] = color
         attrs["custom_color"] = custom_color if color == ItemColor.OTHER else ""
+        return attrs
+
+
+class FoundItemImageAnalysisRequestSerializer(serializers.Serializer):
+    # 분석 요청에서는 사진 한 장이 필수이며 등록과 동일한 사진 검증을 사용한다.
+    image = FoundItemImageField(required=True)
+
+
+class FoundItemImageAnalysisResultSerializer(serializers.Serializer):
+    # AI 결과 중 등록 폼에 제안할 다섯 개의 공개 필드만 검증하고 반환한다.
+    category = serializers.ChoiceField(choices=ItemCategory.choices)
+    color = serializers.ChoiceField(choices=ItemColor.choices)
+    custom_color = serializers.CharField(max_length=50, allow_blank=True)
+    shape = serializers.CharField(max_length=100, allow_blank=True)
+    public_features = serializers.CharField(allow_blank=True)
+
+    def validate(self, attrs):
+        if attrs["color"] == ItemColor.OTHER:
+            if not attrs["custom_color"]:
+                raise serializers.ValidationError({
+                    "custom_color": "기타 색상은 직접 입력할 색상명이 필요합니다.",
+                })
+        else:
+            attrs["custom_color"] = ""
         return attrs
