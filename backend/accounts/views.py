@@ -1,11 +1,16 @@
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny
-from rest_framework_simplejwt.views import TokenObtainPairView
-
+from rest_framework_simplejwt.views import (
+    TokenObtainPairView,
+    TokenRefreshView,
+)
 from django.shortcuts import render
 
-from .serializers import SignupSerializer, LoginSerializer
-
+from .serializers import (
+    SignupSerializer,
+    LoginSerializer,
+    SessionTokenRefreshSerializer,
+)
 # Create your views here.
 
 
@@ -34,3 +39,8 @@ class SignupView(CreateAPIView):
 class LoginView(TokenObtainPairView):
 
     serializer_class = LoginSerializer
+
+# Access Token 재발급 view
+class SessionTokenRefreshView(TokenRefreshView):
+
+    serializer_class = SessionTokenRefreshSerializer

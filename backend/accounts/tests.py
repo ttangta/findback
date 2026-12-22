@@ -602,3 +602,185 @@ class SessionJWTAuthenticationTest(TestCase):
 
         with self.assertRaises(InvalidToken):
             self.authenticate()
+
+# Access Token 재발급 API 테스트
+class TokenRefreshAPITest(APITestCase):
+
+    def setUp(self):
+        self.url = reverse('accounts:token_refresh')
+
+        self.user = User.objects.create_user(
+            username='refresh_test',
+            password='FindBackTest!2026',
+        )
+
+        response = self.client.post(
+            reverse('accounts:login'),
+            {
+                'username': 'refresh_test',
+                'password': 'FindBackTest!2026',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.access_token = response.data['access']
+        self.refresh_token = response.data['refresh']
+
+        self.session = AuthSession.objects.get(user=self.user)
+
+    # 공통 토큰 재발급 요청
+    def request_refresh(self, token=None):
+        return self.client.post(
+            self.url,
+            {
+                'refresh': token if token is not None else self.refresh_token,
+            },
+            format='json'
+        )
+
+    # 1. 정상 Access Token 재발급
+    def test_refresh_success(self):
+        response = self.request_refresh()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        old_access = AccessToken(self.access_token)
+        new_access = AccessToken(response.data['access'])
+
+        self.assertEqual(new_access['sid'], old_access['sid'])
+        self.assertNotEqual(new_access['jti'], old_access['jti'])
+
+        # Refresh Token Rotation 미사용 확인
+        self.assertNotIn('refresh', response.data)
+
+        # 기존 인증 세션 유지 확인
+        self.assertEqual(
+            AuthSession.objects.filter(user=self.user).count(),
+            1,
+        )
+
+    # 2. Refresh Token 누락
+    def test_missing_refresh_token(self):
+        response = self.client.post(
+            self.url,
+            {},
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # 3. 유효하지 않은 토큰
+    def test_invalid_token(self):
+        for token in ('invalid-token', self.access_token):
+            with self.subTest(token_type='invalid'):
+                response = self.request_refresh(token)
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_401_UNAUTHORIZED,
+                )
+
+    # 4. 만료된 Refresh Token
+    def test_expired_refresh_token(self):
+        refresh = RefreshToken(self.refresh_token)
+        refresh.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.request_refresh(str(refresh))
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 5. Blacklist에 등록된 Refresh Token
+    def test_blacklisted_refresh_token(self):
+        RefreshToken(self.refresh_token).blacklist()
+
+        response = self.request_refresh()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 6. 폐기된 인증 세션
+    def test_revoked_session(self):
+        self.session.revoked_at = timezone.now()
+        self.session.save()
+
+        response = self.request_refresh()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 7. 만료된 인증 세션
+    def test_expired_session(self):
+        self.session.expires_at = timezone.now() - timedelta(seconds=1)
+        self.session.save()
+
+        response = self.request_refresh()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 8. 비활성 사용자
+    def test_inactive_user(self):
+        self.user.is_active = False
+        self.user.save()
+
+        response = self.request_refresh()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 9. Refresh JTI 불일치
+    def test_refresh_jti_mismatch(self):
+        self.session.refresh_jti = 'different-jti'
+        self.session.save()
+
+        response = self.request_refresh()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 10. 인증 세션 소유자 불일치
+    def test_session_user_mismatch(self):
+        other_user = User.objects.create_user(
+            username='other_user',
+        )
+
+        self.session.user = other_user
+        self.session.save()
+
+        response = self.request_refresh()
+
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 11. 존재하지 않는 SID
+    def test_nonexistent_session(self):
+        refresh = RefreshToken(self.refresh_token)
+        refresh['sid'] = str(uuid.uuid4())
+
+        response = self.request_refresh(str(refresh))
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
