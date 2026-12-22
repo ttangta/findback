@@ -8,6 +8,7 @@ venv/
 # Django
 db.sqlite3
 media/
+private_media/
 staticfiles/
 
 # Node.js / Vue
