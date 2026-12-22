@@ -14,6 +14,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase, APIRequestFactory
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 from rest_framework_simplejwt.utils import datetime_from_epoch
 from rest_framework.settings import api_settings as drf_settings
 from rest_framework_simplejwt.exceptions import InvalidToken
@@ -783,4 +784,265 @@ class TokenRefreshAPITest(APITestCase):
         self.assertEqual(
             response.status_code,
             status.HTTP_401_UNAUTHORIZED,
+        )
+
+# 즉시 로그아웃 API 테스트
+class LogoutAPITest(APITestCase):
+
+    def setUp(self):
+        self.url = reverse('accounts:logout')
+
+        self.user = User.objects.create_user(
+            username='logout_test',
+            password='FindBackTest!2026',
+        )
+
+        self.payload = {
+            'username': 'logout_test',
+            'password': 'FindBackTest!2026',
+        }
+
+        response = self.client.post(
+            reverse('accounts:login'),
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.access_token = response.data['access']
+        self.refresh_token = response.data['refresh']
+
+        self.session = AuthSession.objects.get(user=self.user)
+
+    # 공통 로그아웃 요청
+    def request_logout(self, token=None):
+        return self.client.post(
+            self.url,
+            {
+                'refresh': token if token is not None else self.refresh_token,
+            },
+            format='json',
+        )
+
+    # 1. 정상 로그아웃
+    def test_logout_success(self):
+        response = self.request_logout()
+
+        view_class = response.resolver_match.func.view_class
+
+        print('Request URL:', self.url)
+        print('View:', view_class)
+        print('Serializer:', view_class().get_serializer_class())
+        print('Response', response.data)
+
+        print(response.data) # 오류 응답 확잉용 추가
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+        self.assertEqual(response.content, b'')
+
+        self.session.refresh_from_db()
+
+        # 인증 세션 폐기 확인
+        self.assertIsNotNone(self.session.revoked_at)
+
+        # Refresh Token Blacklist 등록 여부 확인
+        self.assertTrue(
+            BlacklistedToken.objects.filter(
+                token__jti=self.session.refresh_jti,
+            ).exists()
+        )
+
+    # 2. Refresh Token 누락
+    def test_missing_refresh_token(self):
+        response = self.client.post(
+            self.url,
+            {},
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    # 3. 잘못된 Token
+    def test_invalid_token(self):
+        for token in ('invalid-token', self.access_token):
+            with self.subTest():
+                response = self.request_logout(token)
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_401_UNAUTHORIZED,
+                )
+
+        self.session.refresh_from_db()
+        self.assertIsNone(self.session.revoked_at)
+
+    # 4. 만료된 Refresh Token
+    def test_expired_refresh_token(self):
+        refresh = RefreshToken(self.refresh_token)
+        refresh.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.request_logout(str(refresh))
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 5. 이미 로그아웃한 세션
+    def test_already_logged_out(self):
+        self.assertEqual(
+            self.request_logout().status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        response = self.request_logout()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 6. Access Token이 만료된 상태에서 로그아웃
+    def test_logout_with_expired_access_token(self):
+        access = AccessToken(self.access_token)
+        access.set_exp(lifetime=timedelta(seconds=-1))
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+        response = self.request_logout()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+    # 7. 로그아웃 이후 기존 Access Token 사용 차단
+    def test_access_token_rejected_after_logout(self):
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {self.access_token}',
+        )
+
+        # 로그아웃 이전 정상적인 API 접근
+        response = self.client.get('/findback/v1/lost-reports/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            self.request_logout().status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        # 로그아웃 이후 기존 Access Token으로 접근
+        response = self.client.get('/findback/v1/lost-reports/')
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 8. 로그아웃 이후 Access Token 재발급 차단
+    def test_refresh_rejected_after_logout(self):
+        self.assertEqual(
+            self.request_logout().status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        response = self.client.post(
+            reverse('accounts:token_refresh'),
+            {'refresh': self.refresh_token},
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 9. 다른 로그인 세션에 영향이 없는지 검증
+    def test_other_session_remains_active(self):
+        response = self.client.post(
+            reverse('accounts:login'),
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        other_refresh_token = response.data['refresh']
+        other_refresh = RefreshToken(other_refresh_token)
+
+        self.assertEqual(
+            self.request_logout().status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        other_session = AuthSession.objects.get(
+            sid=other_refresh['sid'],
+        )
+
+        self.assertIsNone(other_session.revoked_at)
+
+        response = self.client.post(
+            reverse('accounts:token_refresh'),
+            {'refresh': other_refresh_token},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    # 10. 인증 세션 정보가 일치하지 않는 Token
+    def test_invalid_session_claims(self):
+        invalid_claims = (
+            ('sid', str(uuid.uuid4())),
+            ('sid', 'invalid-uuid'),
+            ('jti', 'different-jti'),
+            ('user_id', '999999'),
+        )
+
+        for claim, value in invalid_claims:
+            with self.subTest(claim=claim):
+                refresh = RefreshToken(self.refresh_token)
+                refresh[claim] = value
+
+                response = self.request_logout(str(refresh))
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_401_UNAUTHORIZED,
+                )
+
+        self.session.refresh_from_db()
+        self.assertIsNone(self.session.revoked_at)
+
+    # 11. 만료된 인증 세션
+    def test_expired_session(self):
+        self.session.expires_at = timezone.now() - timedelta(seconds=1)
+        self.session.save()
+
+        response = self.request_logout()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 12. 비활성 사용자의 세션 폐기
+    def test_inactive_user_logout(self):
+        self.user.is_active = False
+        self.user.save()
+
+        response = self.request_logout()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
         )

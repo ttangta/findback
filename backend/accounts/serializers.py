@@ -12,6 +12,7 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
     TokenRefreshSerializer,
+    TokenBlacklistSerializer,
 )
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 from rest_framework_simplejwt.utils import datetime_from_epoch
@@ -181,3 +182,48 @@ class SessionTokenRefreshSerializer(TokenRefreshSerializer):
         return {
             'access': str(refresh.access_token),
         }
+
+# 즉시 로그아웃 Serializer
+class LogoutSerializer(TokenBlacklistSerializer):
+
+    @transaction.atomic
+    def validate(self, attrs):
+
+        # Refresh Token 유효성 검증
+        refresh = self.token_class(attrs['refresh'])
+
+        # Refresh Token에 포함된 Claim 추출
+        try:
+            sid = UUID(str(refresh['sid']))
+            user_id =  refresh['user_id']
+            refresh_jti = refresh['jti']
+        except (KeyError, ValueError, TypeError) as exc:
+            raise InvalidToken(
+                '유효하지 않은 인증 토큰입니다.'
+            )from exc
+
+        # 인증 세션 조회 및 행 잠금
+        session = AuthSession.objects.select_for_update().filter(
+            sid=sid,
+        ).first()
+
+        # 인증 세션 유효성 검증
+        if(
+            session is None
+            or str(session.user_id) != str(user_id)
+            or session.refresh_jti != refresh_jti
+            or session.revoked_at is not None
+            or session.expires_at <= timezone.now()
+        ):
+            raise InvalidToken(
+                '유효하지 않은 인증 세션입니다.'
+            )
+
+        # 인증 세션 폐기
+        session.revoked_at = timezone.now()
+        session.save(update_fields=['revoked_at'])
+
+        # Refresh Token Blacklist 등록
+        refresh.blacklist()
+
+        return {}

@@ -1,8 +1,11 @@
+from rest_framework import status
+from rest_framework.response import Response
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
+    TokenBlacklistView,
 )
 from django.shortcuts import render
 
@@ -10,6 +13,7 @@ from .serializers import (
     SignupSerializer,
     LoginSerializer,
     SessionTokenRefreshSerializer,
+    LogoutSerializer,
 )
 # Create your views here.
 
@@ -33,7 +37,7 @@ class SignupView(CreateAPIView):
     permission_classes = [AllowAny]
 
     # 회원가입 API에서 인증 절차를 수행하지 않음
-    authentication_class = []
+    authentication_classes = []
 
 
 class LoginView(TokenObtainPairView):
@@ -44,3 +48,18 @@ class LoginView(TokenObtainPairView):
 class SessionTokenRefreshView(TokenRefreshView):
 
     serializer_class = SessionTokenRefreshSerializer
+
+# 즉시 로그아웃 View
+class LogoutView(TokenBlacklistView):
+
+    serializer_class = LogoutSerializer
+
+    def post(self, request, *args, **kwargs):
+
+        # 부모 클래스의 토큰 검증 및 Serializer 실행
+        super().post(request, *args, **kwargs)
+
+        # 로그아웃 성공 시 204 응답
+        return Response(
+            status=status.HTTP_204_NO_CONTENT,
+        )
