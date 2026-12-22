@@ -4,6 +4,7 @@ from django.core.exceptions import SuspiciousFileOperation
 from django.db import transaction
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
+from django.utils.functional import cached_property
 from PIL import Image
 from rest_framework import serializers, status
 from rest_framework.exceptions import NotAuthenticated, NotFound
@@ -15,10 +16,13 @@ from rest_framework.response import Response
 from common.image_fields import ItemImageField
 
 from .choices import LostReportStatus
+from .matching import rank_matches
 from .models import LostReport
 from .permissions import IsRegularUser
 from .serializers import (
     LostReportListQuerySerializer,
+    LostReportMatchQuerySerializer,
+    LostReportMatchSerializer,
     LostReportSerializer,
     LostReportWriteSerializer,
 )
@@ -70,6 +74,49 @@ class LostReportPagination(PageNumberPagination):
             raise serializers.ValidationError({
                 "page": ["존재하지 않는 페이지입니다."],
             }) from exc
+
+
+class LostReportMatchPagination(LostReportPagination):
+    page_size = 3
+
+
+class LostReportMatchView(LostReportAPIView):
+    """MCH-01 본인의 진행 중인 분실 신고에 대한 습득물 후보 추천."""
+
+    serializer_class = LostReportMatchSerializer
+    pagination_class = LostReportMatchPagination
+    http_method_names = ["get", "head", "options"]
+
+    @cached_property
+    def report(self):
+        report = get_object_or_404(LostReport, pk=self.kwargs["pk"], user=self.request.user)
+        self.check_object_permissions(self.request, report)
+        return report
+
+    @cached_property
+    def ranked_candidates(self):
+        # 응답과 DRF HTML 렌더링에서 동일한 요청의 추천 목록을 재사용한다.
+        return rank_matches(self.report)
+
+    def get_queryset(self):
+        return self.ranked_candidates
+
+    def get(self, request, pk):
+        report = self.report
+        if report.status != LostReportStatus.OPEN:
+            return Response({
+                "code": "INVALID_STATUS_TRANSITION",
+                "message": "진행 중인 분실 신고만 후보를 추천받을 수 있습니다.",
+                "errors": {},
+            }, status=status.HTTP_409_CONFLICT)
+
+        query = LostReportMatchQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+
+        candidates = self.get_queryset()
+        page = self.paginate_queryset(candidates)
+        serializer = self.get_serializer(page, many=True)
+        return self.get_paginated_response(serializer.data)
 
 
 class LostReportListCreateView(LostReportAPIView, ListCreateAPIView):
