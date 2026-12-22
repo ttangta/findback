@@ -1,8 +1,10 @@
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny
+from rest_framework_simplejwt.views import TokenObtainPairView
+
 from django.shortcuts import render
 
-from .serializers import SignupSerializer
+from .serializers import SignupSerializer, LoginSerializer
 
 # Create your views here.
 
@@ -27,3 +29,8 @@ class SignupView(CreateAPIView):
 
     # 회원가입 API에서 인증 절차를 수행하지 않음
     authentication_class = []
+
+
+class LoginView(TokenObtainPairView):
+
+    serializer_class = LoginSerializer

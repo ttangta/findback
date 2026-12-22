@@ -1,10 +1,16 @@
+from django.db import transaction
+
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 
 from rest_framework import serializers
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
+from rest_framework_simplejwt.utils import datetime_from_epoch
 
-from .models import UserRole
+
+from .models import UserRole, AuthSession
 
 User = get_user_model()
 
@@ -92,3 +98,36 @@ class SignupSerializer(serializers.ModelSerializer):
         )
 
         return user
+
+
+class LoginSerializer(TokenObtainPairSerializer):
+
+    # 토큰 발급과 인증 세션 생성을 하나의 트랜잭션으로 처리
+    @transaction.atomic
+    def validate(self, attrs):
+        return super().validate(attrs)
+
+    @classmethod
+    def get_token(cls, user):
+
+        # Refresh Token 생성
+        refresh = super().get_token(user)
+
+        # 인증 세션 생성
+        session = AuthSession.objects.create(
+            user=user,
+            refresh_jti=refresh['jti'],
+            expires_at=datetime_from_epoch(refresh['exp']),
+        )
+
+        # Refresh Token PayLoad 인증 세션 식별자 추가
+        refresh['sid'] = str(session.sid)
+
+        # OutstandingToken에 최종 발급되는 Refresh Token 반영
+        OutstandingToken.objects.filter(
+            jti=refresh['jti'],
+        ).update(
+            token=str(refresh),
+        )
+
+        return refresh

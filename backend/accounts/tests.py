@@ -13,6 +13,8 @@ from django.urls import reverse
 
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+from rest_framework_simplejwt.utils import datetime_from_epoch
 
 # Create your tests here.
 
@@ -380,3 +382,152 @@ class SignupAPITest(APITestCase):
         self.assertFalse(user.is_staff)
         self.assertFalse(user.is_superuser)
         self.assertIsNone(user.custody_site)
+
+# 로그인 API 테스트
+class LoginAPITest(APITestCase):
+
+    def setUp(self):
+        self.url = reverse('accounts:login')
+
+        self.user =  User.objects.create_user(
+            username='login_test',
+            password='FindBackTest!2026',
+        )
+
+        self.payload = {
+            'username': 'login_test',
+            'password': 'FindBackTest!2026',
+        }
+
+    # 1. 정상 로그인 및 JWT 발급
+    def test_login_success(self):
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK
+        )
+
+        access = AccessToken(response.data['access'])
+        refresh = RefreshToken(response.data['refresh'])
+
+        self.assertEqual(str(access['user_id']), str(self.user.pk))
+        self.assertEqual(str(refresh['user_id']), str(self.user.pk))
+
+        # 두 토큰이 동일한 인증 세션에 소속되는지 검증
+        self.assertEqual(access['sid'], refresh['sid'])
+
+        # 인증 세션 저장 결과 검증
+        session = AuthSession.objects.get(sid=refresh['sid'])
+
+        self.assertEqual(session.user, self.user)
+        self.assertEqual(session.refresh_jti, refresh['jti'])
+        self.assertEqual(
+            session.expires_at,
+            datetime_from_epoch(refresh['exp']),
+
+        )
+        self.assertIsNone(session.revoked_at)
+
+    # 2. 잘못된 비밀번호
+    def test_invalid_password(self):
+        self.payload['password'] = 'wrong_password'
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self.assertFalse(AuthSession.objects.exists())
+
+    # 3. 존재하지 않는 사용자
+    def test_nonexistent_user(self):
+        self.payload['username'] = 'unknown_user'
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self.assertFalse(AuthSession.objects.exists())
+
+    # 4. 비활성 계정 로그인 차단
+    def test_inactive_user(self):
+        self.user.is_active = False
+        self.user.save()
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self.assertFalse(AuthSession.objects.exists())
+
+    # 5. 필수 입력값 누락
+    def test_missing_required_fields(self):
+        for field in ('username', 'password'):
+            with self.subTest(field=field):
+                payload = self.payload.copy()
+                payload.pop(field)
+
+                response = self.client.post(
+                    self.url,
+                    payload,
+                    format='json',
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+
+                self.assertFalse(AuthSession.objects.exists())
+
+    # 6. 동일 사용자의 복수 로그인 세션
+    def test_multiple_login_session(self):
+        response1 = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        response2 = self.client.post(
+            self.url,
+            self.payload,
+            format='json',
+        )
+
+        self.assertEqual(response1.status_code, status.HTTP_200_OK)
+        self.assertEqual(response2.status_code, status.HTTP_200_OK)
+
+        refresh1 = RefreshToken(response1.data['refresh'])
+        refresh2 = RefreshToken(response2.data['refresh'])
+
+        self.assertNotEqual(refresh1['sid'], refresh2['sid'])
+
+        self.assertEqual(
+            AuthSession.objects.filter(user=self.user).count(),
+            2,
+        )
