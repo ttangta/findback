@@ -4,14 +4,23 @@ from django.db import transaction
 from rest_framework import serializers
 from rest_framework.reverse import reverse
 
-from common.choices import ItemColor
+from common.choices import ItemCategory, ItemColor
 from common.image_fields import ItemImageField
 
+from .choices import LostReportStatus
 from .models import LostReport
 
 
+class LostReportListQuerySerializer(serializers.Serializer):
+    """분실 신고 목록의 페이지 및 검색 조건을 검증한다."""
+
+    page = serializers.IntegerField(min_value=1, required=False)
+    status = serializers.ChoiceField(choices=LostReportStatus.choices, required=False)
+    category = serializers.ChoiceField(choices=ItemCategory.choices, required=False)
+
+
 class LostReportSerializer(serializers.ModelSerializer):
-    """등록 성공 응답에 필요한 본인 신고 정보를 반환한다."""
+    """등록, 목록 및 상세 응답에 동일한 본인 신고 정보를 반환한다."""
 
     image = serializers.SerializerMethodField()
     has_active_claim = serializers.SerializerMethodField()

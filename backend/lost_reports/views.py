@@ -3,8 +3,9 @@ from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from PIL import Image
 from rest_framework import serializers, status
-from rest_framework.exceptions import NotAuthenticated
-from rest_framework.generics import CreateAPIView, GenericAPIView
+from rest_framework.exceptions import NotAuthenticated, NotFound
+from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveAPIView
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 
@@ -13,7 +14,11 @@ from common.image_fields import ItemImageField
 from .choices import LostReportStatus
 from .models import LostReport
 from .permissions import IsRegularUser
-from .serializers import LostReportSerializer, LostReportWriteSerializer
+from .serializers import (
+    LostReportListQuerySerializer,
+    LostReportSerializer,
+    LostReportWriteSerializer,
+)
 
 
 class LostReportAPIView(GenericAPIView):
@@ -45,12 +50,42 @@ class LostReportAPIView(GenericAPIView):
         return response
 
 
-class LostReportCreateView(LostReportAPIView, CreateAPIView):
-    """LRT-02 분실 신고 등록."""
+class LostReportPagination(PageNumberPagination):
+    page_size = 10
 
-    serializer_class = LostReportWriteSerializer
+    def paginate_queryset(self, queryset, request, view=None):
+        # 존재하지 않는 페이지 번호는 목록의 입력값 오류로 처리한다.
+        try:
+            return super().paginate_queryset(queryset, request, view)
+        except NotFound as exc:
+            raise serializers.ValidationError({
+                "page": ["존재하지 않는 페이지입니다."],
+            }) from exc
+
+
+class LostReportListCreateView(LostReportAPIView, ListCreateAPIView):
+    """LRT-01 본인 분실 신고 목록 및 LRT-02 분실 신고 등록."""
+
+    serializer_class = LostReportSerializer
     parser_classes = [JSONParser, MultiPartParser]
-    http_method_names = ["post", "options"]
+    pagination_class = LostReportPagination
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return LostReportWriteSerializer
+        return super().get_serializer_class()
+
+    def get_queryset(self):
+        query = LostReportListQuerySerializer(data=self.request.query_params)
+        query.is_valid(raise_exception=True)
+        filters = query.validated_data.copy()
+        filters.pop("page", None)
+
+        # 본인 신고에 한해 요청된 상태·카테고리를 적용하고 최신순으로 정렬한다.
+        return LostReport.objects.filter(user=self.request.user, **filters).order_by(
+            "-created_at", "-id",
+        )
 
     def create(self, request, *args, **kwargs):
         if set(request.FILES) - {"image"} or len(request.FILES.getlist("image")) > 1:
@@ -61,6 +96,17 @@ class LostReportCreateView(LostReportAPIView, CreateAPIView):
         report = serializer.save(user=request.user, status=LostReportStatus.OPEN)
         response_serializer = LostReportSerializer(report, context=self.get_serializer_context())
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class LostReportDetailView(LostReportAPIView, RetrieveAPIView):
+    """LRT-03 본인 분실 신고 상세 조회."""
+
+    serializer_class = LostReportSerializer
+    http_method_names = ["get", "head", "options"]
+
+    def get_queryset(self):
+        # 타인의 신고와 존재하지 않는 신고는 동일하게 404를 반환한다.
+        return LostReport.objects.filter(user=self.request.user)
 
 
 class LostReportImageView(LostReportAPIView):

@@ -74,6 +74,14 @@ class LostReportAPITest(APITestCase):
     def image_url(self, report_id):
         return reverse("lost_reports:report-image", args=[report_id])
 
+    def detail_url(self, report_id):
+        return reverse("lost_reports:report-detail", args=[report_id])
+
+    def create_report(self, **overrides):
+        values = {"user": self.user, **self.payload}
+        values.update(overrides)
+        return LostReport.objects.create(**values)
+
     def photo(self, image_format="PNG", filename="private-name.png"):
         return SimpleUploadedFile(filename, image_bytes(image_format), content_type="image/png")
 
@@ -88,6 +96,151 @@ class LostReportAPITest(APITestCase):
         self.assertEqual(response.status_code, expected_status, response.data)
         self.assertEqual(set(response.data), {"code", "message", "errors"})
         self.assertEqual(response.data["code"], code)
+
+    def result_ids(self, response):
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(set(response.data), {"count", "next", "previous", "results"})
+        return [report["id"] for report in response.data["results"]]
+
+    def test_lrt01_returns_empty_page_when_user_has_no_reports(self):
+        self.create_report(user=self.other_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"count": 0, "next": None, "previous": None, "results": []})
+
+    def test_lrt01_returns_only_owned_reports_in_all_statuses(self):
+        reports = [self.create_report(status=value) for value in LostReportStatus.values]
+        self.create_report(user=self.other_user)
+
+        # 사용자 식별자를 요청에 넣어도 조회 범위는 인증된 본인으로 유지된다.
+        response = self.client.get(self.url, {"user": self.other_user.pk})
+        self.assertCountEqual(self.result_ids(response), [report.pk for report in reports])
+        self.assertEqual(response.data["count"], 3)
+        self.assertCountEqual([row["status"] for row in response.data["results"]], LostReportStatus.values)
+        for row in response.data["results"]:
+            self.assertNotIn("user", row)
+            self.assertFalse(row["has_active_claim"])
+
+    def test_lrt01_filters_by_status_and_category(self):
+        umbrella = self.create_report()
+        tumbler = self.create_report(category=ItemCategory.TUMBLER)
+        resolved = self.create_report(status=LostReportStatus.RESOLVED)
+        canceled = self.create_report(category=ItemCategory.POUCH, status=LostReportStatus.CANCELED)
+        self.create_report(user=self.other_user, category=ItemCategory.UMBRELLA)
+
+        for params, expected in (
+            ({"status": LostReportStatus.OPEN}, [umbrella.pk, tumbler.pk]),
+            ({"status": LostReportStatus.RESOLVED}, [resolved.pk]),
+            ({"status": LostReportStatus.CANCELED}, [canceled.pk]),
+            ({"category": ItemCategory.UMBRELLA}, [umbrella.pk, resolved.pk]),
+            ({"category": ItemCategory.TUMBLER, "status": LostReportStatus.OPEN}, [tumbler.pk]),
+            ({"category": ItemCategory.POUCH, "status": LostReportStatus.OPEN}, []),
+        ):
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertCountEqual(self.result_ids(response), expected)
+                self.assertEqual(response.data["count"], len(expected))
+
+    def test_lrt01_orders_by_created_at_and_id_and_paginates(self):
+        older = self.create_report()
+        tied = [self.create_report() for _ in range(11)]
+        newer = self.create_report()
+        foreign = self.create_report(user=self.other_user)
+        tied_at = timezone.now()
+        LostReport.objects.filter(pk__in=[report.pk for report in tied]).update(created_at=tied_at)
+        LostReport.objects.filter(pk=older.pk).update(created_at=tied_at - timedelta(days=1))
+        LostReport.objects.filter(pk__in=[newer.pk, foreign.pk]).update(created_at=tied_at + timedelta(days=1))
+        expected = [newer.pk, *sorted((report.pk for report in tied), reverse=True), older.pk]
+
+        first = self.client.get(self.url)
+        second = self.client.get(self.url, {"page": 2})
+        self.assertEqual(self.result_ids(first), expected[:10])
+        self.assertEqual(self.result_ids(second), expected[10:])
+        self.assertEqual(first.data["count"], 13)
+        self.assertEqual(second.data["count"], 13)
+        self.assertIsNotNone(first.data["next"])
+        self.assertIsNone(first.data["previous"])
+        self.assertIsNone(second.data["next"])
+        self.assertIsNotNone(second.data["previous"])
+
+    def test_lrt01_rejects_invalid_filters_and_pages(self):
+        self.create_report()
+        for query, field in (
+            ({"page": 0}, "page"),
+            ({"page": -1}, "page"),
+            ({"page": "invalid"}, "page"),
+            ({"page": 2}, "page"),
+            ({"status": "INVALID"}, "status"),
+            ({"category": "INVALID"}, "category"),
+        ):
+            with self.subTest(query=query):
+                response = self.client.get(self.url, query)
+                self.assert_error(response, 400, "VALIDATION_ERROR")
+                self.assertIn(field, response.data["errors"])
+                self.assertIsInstance(response.data["errors"][field], list)
+
+    def test_lrt03_returns_owned_reports_in_all_statuses(self):
+        for value in LostReportStatus.values:
+            with self.subTest(status=value):
+                report = self.create_report(status=value, lost_at=timezone.now())
+                response = self.client.get(self.detail_url(report.pk))
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.data["id"], report.pk)
+                self.assertEqual(response.data["status"], value)
+                self.assertEqual(response.data["description"], report.description)
+                self.assertIsNone(response.data["image"])
+                self.assertFalse(response.data["has_active_claim"])
+                for field in ("lost_at", "created_at", "updated_at"):
+                    self.assertTrue(response.data[field].endswith("Z"))
+
+    def test_lrt03_rejects_foreign_and_missing_reports(self):
+        own = self.create_report()
+        foreign = self.create_report(user=self.other_user)
+        self.assertEqual(self.client.get(self.detail_url(own.pk)).status_code, 200)
+        for report_id in (foreign.pk, foreign.pk + 999):
+            with self.subTest(report_id=report_id):
+                self.assert_error(self.client.get(self.detail_url(report_id)), 404, "RESOURCE_NOT_FOUND")
+
+    def test_lrt01_and_lrt03_share_registration_response_and_protected_image_url(self):
+        report, created = self.create_with_photo()
+        listed = self.client.get(self.url)
+        detail = self.client.get(self.detail_url(report.pk))
+        self.assertEqual(self.result_ids(listed), [report.pk])
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(listed.data["results"][0], created.data)
+        self.assertEqual(detail.data, created.data)
+        self.assertEqual(urlsplit(detail.data["image"]).path, self.image_url(report.pk))
+        self.assertNotIn(report.image.name, detail.data["image"])
+
+    def test_lrt01_and_lrt03_reject_invalid_authentication_and_roles(self):
+        report = self.create_report()
+        urls = (self.url, self.detail_url(report.pk))
+
+        self.authenticate()
+        for url in urls:
+            self.assert_error(self.client.get(url), 401, "AUTHENTICATION_REQUIRED")
+        for user in (self.operator, self.admin):
+            _, access, _ = self.issue_tokens(user)
+            self.authenticate(access)
+            for url in urls:
+                with self.subTest(user=user.username, url=url):
+                    self.assert_error(self.client.get(url), 403, "PERMISSION_DENIED")
+        for token in (AccessToken.for_user(self.user), self.refresh, "invalid-token"):
+            self.authenticate(token)
+            for url in urls:
+                self.assert_error(self.client.get(url), 401, "INVALID_TOKEN")
+
+        self.authenticate(self.access)
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        for url in urls:
+            self.assert_error(self.client.get(url), 401, "INVALID_TOKEN")
+        self.user.is_active = True
+        self.user.save(update_fields=["is_active"])
+        self.session.revoked_at = timezone.now()
+        self.session.save(update_fields=["revoked_at"])
+        for url in urls:
+            self.assert_error(self.client.get(url), 401, "INVALID_TOKEN")
 
     def test_lrt02_server_assigns_user_and_status_and_returns_contract(self):
         response = self.client.post(self.url, {
@@ -305,13 +458,20 @@ class LostReportAPITest(APITestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(b"".join(response.streaming_content), image_bytes())
 
-    def test_registration_and_image_allow_only_supported_methods(self):
+    def test_report_and_image_allow_only_supported_methods(self):
         report, _ = self.create_with_photo()
-        for method, url in (("get", self.url), ("patch", self.url), ("delete", self.url),
-                            ("post", self.image_url(report.pk)), ("patch", self.image_url(report.pk))):
+        detail_url = self.detail_url(report.pk)
+        image_url = self.image_url(report.pk)
+        for method, url in (
+            ("put", self.url), ("patch", self.url), ("delete", self.url),
+            ("post", detail_url), ("put", detail_url), ("patch", detail_url), ("delete", detail_url),
+            ("post", image_url), ("patch", image_url),
+        ):
             with self.subTest(method=method, url=url):
                 self.assert_error(getattr(self.client, method)(url), 405, "METHOD_NOT_ALLOWED")
-        response = self.client.head(self.image_url(report.pk))
+        for url in (self.url, detail_url):
+            self.assertEqual(self.client.head(url).status_code, 200)
+        response = self.client.head(image_url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "image/png")
         self.assertEqual(b"".join(response.streaming_content), b"")
