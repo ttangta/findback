@@ -21,6 +21,11 @@ from items.views import serve_found_item_photo
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+
+    # Accounts API
+    path('findback/v1/', include('accounts.urls')),
+
+    # Item API
     path('findback/v1/', include('items.urls')),
     path('findback/v1/', include('lost_reports.urls')),
     # 개발 환경에서 공개 습득물 사진 경로만 연결한다.
