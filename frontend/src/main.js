@@ -4,6 +4,7 @@ import piniaPluginPersistedstate from 'pinia-plugin-persistedstate'
 
 import App from './App.vue'
 import router from './router'
+import { installAuthInterceptors } from './api/auth-interceptors.js'
 
 const app = createApp(App)
 
@@ -14,7 +15,7 @@ pinia.use(piniaPluginPersistedstate)
 
 app.use(pinia)
 
-// 공통 인증 인터셉터 들고
+// 공통 인증 인터셉터 등록
 installAuthInterceptors(pinia)
 
 app.use(router)

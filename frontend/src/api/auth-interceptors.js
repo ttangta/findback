@@ -19,7 +19,7 @@ export const installAuthInterceptors = (pinia) => {
   )
 
   // 요청 인터셉터
-  apiClient.interceptors.request.user((config) => {
+  apiClient.interceptors.request.use((config) => {
     // 이전 인증 세션의 요청 재시도 방지
     if (config._retry && config._authVersion !== authVersion){
       throw new Error('인증 세션이 변경되었습니다.')
@@ -78,9 +78,9 @@ export const installAuthInterceptors = (pinia) => {
       if (
         accounts.accessToken &&
         originalRequest.headers.get('Authorization') !==
-          `Beare ${accounts.accessToken}`
+          `Bearer ${accounts.accessToken}`
       ){
-        return apiClient(originlaRequest)
+        return apiClient(originalRequest)
       }
 
       const currentVersion = authVersion
@@ -108,12 +108,12 @@ export const installAuthInterceptors = (pinia) => {
           currentVersion === authVersion &&
           [400, 401, 403].includes(refreshError.response?.status)
         ){
-          accounts/clearAuth()
+          accounts.clearAuth()
         }
 
         throw refreshError
       }finally {
-        if (refrehsPromise === pendingRefresh ){
+        if (refreshPromise === pendingRefresh ){
           refreshPromise = null
           refreshingVersion = null
         }
