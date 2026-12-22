@@ -19,6 +19,7 @@ from rest_framework_simplejwt.utils import datetime_from_epoch
 from rest_framework_simplejwt.exceptions import InvalidToken
 
 from .models import UserRole, AuthSession
+from custody.models import CustodySite
 
 User = get_user_model()
 
@@ -227,3 +228,30 @@ class LogoutSerializer(TokenBlacklistSerializer):
         refresh.blacklist()
 
         return {}
+
+# 사용자 소속 보관처 정보 Serializer
+class CustodySiteSummarySerializer(serializers.ModelSerializer):
+
+    class Meta:
+        model = CustodySite
+        fields = ('id', 'name', 'is_active')
+        read_only_fields = fields
+
+# 내 정보 조회 Serializer
+class MeSerializer(serializers.ModelSerializer):
+
+    custody_site = CustodySiteSummarySerializer(read_only=True)
+
+    class Meta:
+        model = User
+
+        fields = (
+            'id',
+            'username',
+            'email',
+            'role',
+            'is_superuser',
+            'custody_site',
+        )
+
+        read_only_fields = fields

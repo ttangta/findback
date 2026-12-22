@@ -1,7 +1,13 @@
 from rest_framework import status
 from rest_framework.response import Response
-from rest_framework.generics import CreateAPIView
-from rest_framework.permissions import AllowAny
+from rest_framework.generics import (
+    CreateAPIView,
+    RetrieveAPIView,
+)
+from rest_framework.permissions import (
+    AllowAny,
+    IsAuthenticated,
+)
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
@@ -14,6 +20,7 @@ from .serializers import (
     LoginSerializer,
     SessionTokenRefreshSerializer,
     LogoutSerializer,
+    MeSerializer,
 )
 # Create your views here.
 
@@ -63,3 +70,16 @@ class LogoutView(TokenBlacklistView):
         return Response(
             status=status.HTTP_204_NO_CONTENT,
         )
+
+# 내 정보 조회 View
+class MeView(RetrieveAPIView):
+
+    serializer_class = MeSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_object(self):
+        user = self.request.user
+
+        self.check_object_permissions(self.request, user)
+
+        return user

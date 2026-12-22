@@ -829,15 +829,6 @@ class LogoutAPITest(APITestCase):
     def test_logout_success(self):
         response = self.request_logout()
 
-        view_class = response.resolver_match.func.view_class
-
-        print('Request URL:', self.url)
-        print('View:', view_class)
-        print('Serializer:', view_class().get_serializer_class())
-        print('Response', response.data)
-
-        print(response.data) # 오류 응답 확잉용 추가
-
         self.assertEqual(
             response.status_code,
             status.HTTP_204_NO_CONTENT,
@@ -1045,4 +1036,171 @@ class LogoutAPITest(APITestCase):
         self.assertEqual(
             response.status_code,
             status.HTTP_204_NO_CONTENT,
+        )
+
+# 내 정보 조회 API 테스트
+class MeAPITest(APITestCase):
+
+    def setUp(self):
+        self.url = reverse('accounts:me')
+        self.password = 'FindBackTest!2026'
+
+        self.user = User.objects.create_user(
+            username='me_test',
+            password=self.password,
+            email='me@example.com',
+        )
+
+    # 공통 로그인 및 인증 헤더 설정
+    def login(self, user):
+        response = self.client.post(
+            reverse('accounts:login'),
+            {
+                'username': user.username,
+                'password': self.password,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {response.data['access']}",
+        )
+
+        return response.data
+
+    # 1. 일반 사용자 정보 조회
+    def test_me_success(self):
+        self.login(self.user)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            response.data,
+            {
+                'id': self.user.pk,
+                'username': self.user.username,
+                'email': self.user.email,
+                'role': UserRole.USER,
+                'is_superuser': False,
+                'custody_site': None,
+            },
+        )
+
+    # 2. 운영자 정보 및 소속 보관처 조회
+    def test_operator_me_success(self):
+        custody_site = CustodySite.objects.create(
+            name='테스트 보관처',
+            address='테스트 주소',
+            is_active=True,
+        )
+
+        operator = User.objects.create_user(
+            username='operator_me_test',
+            password=self.password,
+            role=UserRole.OPERATOR,
+            custody_site=custody_site,
+        )
+
+        self.login(operator)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], operator.pk)
+        self.assertEqual(response.data['role'], UserRole.OPERATOR)
+
+
+        self.assertEqual(
+            response.data['custody_site'],
+            {
+                'id': custody_site.pk,
+                'name': custody_site.name,
+                'is_active': True,
+            },
+        )
+
+        self.assertNotIn('password', response.data)
+
+    # 3. 인증되지 않은 사용자 접근 차단
+    def test_unauthenticated_user(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 4. 잘못된 Token 및 Refresh Token 접근 차단
+    def test_invalid_token(self):
+        tokens = self.login(self.user)
+
+        for token in ('invalid-token', tokens['refresh']):
+            with self.subTest():
+                self.client.credentials(
+                    HTTP_AUTHORIZATION=f'Bearer {token}',
+                )
+
+                response = self.client.get(self.url)
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_401_UNAUTHORIZED,
+                )
+
+    # 5. 만료된 Access Token 접근 차단
+    def test_expired_access_token(self):
+        tokens = self.login(self.user)
+
+        access = AccessToken(tokens['access'])
+        access.set_exp(lifetime=timedelta(seconds=-1))
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 6. 로그아웃 이후 접근 차단
+    def test_revoked_session(self):
+        tokens = self.login(self.user)
+
+        response = self.client.post(
+            reverse('accounts:logout'),
+            {'refresh': tokens['refresh']},
+            format='json',
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    # 7. 비활성 사용자 접근 차단
+    def test_inactive_user(self):
+        self.login(self.user)
+
+        self.user.is_active = False
+        self.user.save(update_fields=['is_active'])
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
         )
