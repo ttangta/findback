@@ -5,6 +5,7 @@ import piniaPluginPersistedstate from 'pinia-plugin-persistedstate'
 import App from './App.vue'
 import router from './router'
 import { installAuthInterceptors } from './api/auth-interceptors.js'
+import '@/assets/main.css'
 
 const app = createApp(App)
 

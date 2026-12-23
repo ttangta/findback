@@ -1,7 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAccountsStore } from '@/stores/accounts'
 
-import HomeView from '@/views/HomeView.vue'
 import SignupView from '@/views/accounts/SignupView.vue'
 import LoginView from '@/views/accounts/LoginView.vue'
 import ProfileView from '@/views/accounts/ProfileView.vue'
@@ -9,6 +8,7 @@ import ProfileView from '@/views/accounts/ProfileView.vue'
 import CustodySiteListView from '@/views/custody/CustodySiteListView.vue'
 import CustodySiteDetailView from '@/views/custody/CustodySiteDetailView.vue'
 import CustodySiteFormView from '@/views/custody/CustodySiteFormView.vue'
+import { lostAndFoundRoutes } from './lostAndFoundRoutes'
 
 
 const router = createRouter({
@@ -17,7 +17,7 @@ const router = createRouter({
     {
       path: '/',
       name: 'home',
-      component: HomeView,
+      redirect: { name: 'items' },
     },
     {
       path: '/signup',
@@ -77,7 +77,13 @@ const router = createRouter({
       component: CustodySiteDetailView,
       meta: { custody: true },
     },
+    ...lostAndFoundRoutes,
+    { path: '/:pathMatch(.*)*', redirect: { name: 'items' } },
   ],
+  scrollBehavior(to, from, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (to.name !== from.name) return { top: 0 }
+  },
 })
 
 // 전역 인증 Navigation Guard
@@ -95,12 +101,12 @@ router.beforeEach(async(to) => {
   }
 
   // 로그인 사용자의 Custody 페이지 접근 시 사용자 정보 조회
-  if (to.meta.custody && accounts.isAuthenticated){
+  if ((!accounts.user || to.meta.custody) && accounts.isAuthenticated){
     const currentRefreshToken = accounts.refreshToken
 
     try{
       await accounts.fetchMe()
-    }catch(error){
+    }catch{
       if (accounts.refreshToken === currentRefreshToken){
         accounts.user = null
       }
@@ -113,6 +119,10 @@ router.beforeEach(async(to) => {
 
         }
       }
+
+      if (to.meta.role){
+        return { name: accounts.isAuthenticated ? 'profile' : 'login' }
+      }
     }
   }
 
@@ -124,6 +134,9 @@ router.beforeEach(async(to) => {
     if (accounts.user?.is_superuser !== true){
       return { name: 'custody-site-list' }
     }
+  }
+  if (to.meta.role && (accounts.user?.is_superuser || accounts.user?.role !== to.meta.role)) {
+    return { name: 'access-denied' }
   }
   // 페이지 이동 허용
   return true

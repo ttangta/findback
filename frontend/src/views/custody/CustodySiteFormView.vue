@@ -145,7 +145,7 @@ const initializeForm = async () => {
         }
 
         isReady.value = true
-    }catch(error){
+    }catch{
         errorMessage.value = '보관소 정보를 불러오지 못했습니다.'
     }finally{
         isLoading.value = false
